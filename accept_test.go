@@ -561,6 +561,12 @@ func Test_selectDeflate(t *testing.T) {
 			expOK:  false,
 		},
 		{
+			name:   "permessage-deflate/empty-parameter",
+			mode:   CompressionNoContextTakeover,
+			header: "permessage-deflate;;",
+			expOK:  false,
+		},
+		{
 			name:   "permessage-deflate/unknown-parameter",
 			mode:   CompressionNoContextTakeover,
 			header: "permessage-deflate; meow, permessage-deflate; client_max_window_bits",
@@ -582,6 +588,44 @@ func Test_selectDeflate(t *testing.T) {
 			copts, ok := selectDeflate(websocketExtensions(h), tc.mode)
 			assert.Equal(t, "selected options", tc.expOK, ok)
 			assert.Equal(t, "compression options", tc.expCopts, copts)
+		})
+	}
+}
+
+func BenchmarkAcceptDelimiterHeaders(b *testing.B) {
+	cases := []struct {
+		name   string
+		header string
+		value  string
+	}{
+		{"connection-commas", "Connection", strings.Repeat(",", http.DefaultMaxHeaderBytes) + "Upgrade"},
+		{"extension-commas", "Sec-WebSocket-Extensions", strings.Repeat(",", http.DefaultMaxHeaderBytes)},
+		{"extension-semicolons", "Sec-WebSocket-Extensions", strings.Repeat(";", http.DefaultMaxHeaderBytes)},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.Header.Set("Connection", "Upgrade")
+			r.Header.Set("Upgrade", "websocket")
+			r.Header.Set("Sec-WebSocket-Version", "13")
+			r.Header.Set("Sec-WebSocket-Key", xrand.Base64(16))
+			r.Header.Set(tc.header, tc.value)
+
+			errHijack := errors.New("hijack error")
+			b.ReportAllocs()
+			for b.Loop() {
+				w := mockHijacker{
+					ResponseWriter: httptest.NewRecorder(),
+					hijack: func() (net.Conn, *bufio.ReadWriter, error) {
+						return nil, nil, errHijack
+					},
+				}
+				_, err := Accept(w, r, &AcceptOptions{CompressionMode: CompressionNoContextTakeover})
+				if !errors.Is(err, errHijack) {
+					b.Fatalf("expected hijack error, got %v", err)
+				}
+			}
 		})
 	}
 }

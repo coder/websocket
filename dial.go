@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -315,20 +316,28 @@ func verifySubprotocol(subprotos []string, resp *http.Response) error {
 }
 
 func verifyServerExtensions(copts *compressionOptions, h http.Header) (*compressionOptions, error) {
-	exts := websocketExtensions(h)
-	if len(exts) == 0 {
+	var ext websocketExtension
+	count := 0
+	for e := range websocketExtensions(h) {
+		if count == 0 {
+			ext = e
+		}
+		count++
+		if count == 2 {
+			break
+		}
+	}
+	if count == 0 {
 		return nil, nil
 	}
-
-	ext := exts[0]
-	if ext.name != "permessage-deflate" || len(exts) > 1 || copts == nil {
-		return nil, fmt.Errorf("WebSocket protcol violation: unsupported extensions from server: %+v", exts[1:])
+	if ext.name != "permessage-deflate" || count > 1 || copts == nil {
+		return nil, errors.New("WebSocket protcol violation: unsupported extensions from server")
 	}
 
 	_copts := *copts
 	copts = &_copts
 
-	for _, p := range ext.params {
+	for p := range ext.params {
 		switch p {
 		case "client_no_context_takeover":
 			copts.clientNoContextTakeover = true

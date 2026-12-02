@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log"
 	"net/http"
 	"net/textproto"
@@ -264,9 +265,8 @@ func match(pattern, s string) (bool, error) {
 }
 
 func selectSubprotocol(r *http.Request, subprotocols []string) string {
-	cps := headerTokens(r.Header, "Sec-WebSocket-Protocol")
 	for _, sp := range subprotocols {
-		for _, cp := range cps {
+		for cp := range headerTokens(r.Header, "Sec-WebSocket-Protocol") {
 			if strings.EqualFold(sp, cp) {
 				return cp
 			}
@@ -275,11 +275,11 @@ func selectSubprotocol(r *http.Request, subprotocols []string) string {
 	return ""
 }
 
-func selectDeflate(extensions []websocketExtension, mode CompressionMode) (*compressionOptions, bool) {
+func selectDeflate(extensions iter.Seq[websocketExtension], mode CompressionMode) (*compressionOptions, bool) {
 	if mode == CompressionDisabled {
 		return nil, false
 	}
-	for _, ext := range extensions {
+	for ext := range extensions {
 		switch ext.name {
 		// We used to implement x-webkit-deflate-frame too for Safari but Safari has bugs...
 		// See https://github.com/coder/websocket/issues/218
@@ -295,7 +295,7 @@ func selectDeflate(extensions []websocketExtension, mode CompressionMode) (*comp
 
 func acceptDeflate(ext websocketExtension, mode CompressionMode) (*compressionOptions, bool) {
 	copts := mode.opts()
-	for _, p := range ext.params {
+	for p := range ext.params {
 		switch p {
 		case "client_no_context_takeover":
 			copts.clientNoContextTakeover = true
@@ -318,7 +318,7 @@ func acceptDeflate(ext websocketExtension, mode CompressionMode) (*compressionOp
 }
 
 func headerContainsTokenIgnoreCase(h http.Header, key, token string) bool {
-	for _, t := range headerTokens(h, key) {
+	for t := range headerTokens(h, key) {
 		if strings.EqualFold(t, token) {
 			return true
 		}
@@ -328,43 +328,42 @@ func headerContainsTokenIgnoreCase(h http.Header, key, token string) bool {
 
 type websocketExtension struct {
 	name   string
-	params []string
+	params iter.Seq[string]
 }
 
-func websocketExtensions(h http.Header) []websocketExtension {
-	var exts []websocketExtension
-	extStrs := headerTokens(h, "Sec-WebSocket-Extensions")
-	for _, extStr := range extStrs {
-		if extStr == "" {
-			continue
+func websocketExtensions(h http.Header) iter.Seq[websocketExtension] {
+	return func(yield func(websocketExtension) bool) {
+		for token := range headerTokens(h, "Sec-WebSocket-Extensions") {
+			name, rawParams, hasParams := strings.Cut(token, ";")
+			params := func(yieldParam func(string) bool) {
+				if !hasParams {
+					return
+				}
+				for param := range strings.SplitSeq(rawParams, ";") {
+					if !yieldParam(strings.TrimSpace(param)) {
+						return
+					}
+				}
+			}
+			if !yield(websocketExtension{name: strings.TrimSpace(name), params: params}) {
+				return
+			}
 		}
-
-		vals := strings.Split(extStr, ";")
-		for i := range vals {
-			vals[i] = strings.TrimSpace(vals[i])
-		}
-
-		e := websocketExtension{
-			name:   vals[0],
-			params: vals[1:],
-		}
-
-		exts = append(exts, e)
 	}
-	return exts
 }
 
-func headerTokens(h http.Header, key string) []string {
+func headerTokens(h http.Header, key string) iter.Seq[string] {
 	key = textproto.CanonicalMIMEHeaderKey(key)
-	var tokens []string
-	for _, v := range h[key] {
-		v = strings.TrimSpace(v)
-		for _, t := range strings.Split(v, ",") {
-			t = strings.TrimSpace(t)
-			tokens = append(tokens, t)
+	return func(yield func(string) bool) {
+		for _, v := range h[key] {
+			for token := range strings.SplitSeq(v, ",") {
+				token = strings.TrimSpace(token)
+				if token != "" && !yield(token) {
+					return
+				}
+			}
 		}
 	}
-	return tokens
 }
 
 var keyGUID = []byte("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
