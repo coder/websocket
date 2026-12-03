@@ -317,21 +317,16 @@ func verifySubprotocol(subprotos []string, resp *http.Response) error {
 
 func verifyServerExtensions(copts *compressionOptions, h http.Header) (*compressionOptions, error) {
 	var ext websocketExtension
-	count := 0
+	found := false
 	for e := range websocketExtensions(h) {
-		if count == 0 {
-			ext = e
+		if found || copts == nil || e.name != "permessage-deflate" {
+			return nil, errors.New("WebSocket protcol violation: unsupported extensions from server")
 		}
-		count++
-		if count == 2 {
-			break
-		}
+		ext = e
+		found = true
 	}
-	if count == 0 {
+	if !found {
 		return nil, nil
-	}
-	if ext.name != "permessage-deflate" || count > 1 || copts == nil {
-		return nil, errors.New("WebSocket protcol violation: unsupported extensions from server")
 	}
 
 	_copts := *copts
