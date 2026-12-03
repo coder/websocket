@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -588,6 +589,129 @@ func Test_selectDeflate(t *testing.T) {
 			copts, ok := selectDeflate(websocketExtensions(h), tc.mode)
 			assert.Equal(t, "selected options", tc.expOK, ok)
 			assert.Equal(t, "compression options", tc.expCopts, copts)
+		})
+	}
+}
+
+func TestHeaderParsingAllocations(t *testing.T) {
+	// Allocation counters are process-wide, so this test must not run in parallel.
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+	const (
+		key    = "dGhlIHNhbXBsZSBub25jZQ=="
+		runs   = 100
+		rounds = 3
+	)
+	newRequest := func() *http.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Sec-WebSocket-Version", "13")
+		r.Header.Set("Sec-WebSocket-Key", key)
+		return r
+	}
+
+	cases := []struct {
+		name    string
+		prepare func(int) func() bool
+	}{
+		{"connection", func(n int) func() bool {
+			r := newRequest()
+			r.Header.Set("Connection", strings.Repeat("keep-alive,", n)+"Upgrade")
+			w := httptest.NewRecorder()
+			return func() bool { _, err := verifyClientRequest(w, r); return err == nil }
+		}},
+		{"upgrade", func(n int) func() bool {
+			r := newRequest()
+			r.Header.Set("Upgrade", strings.Repeat("other,", n)+"websocket")
+			w := httptest.NewRecorder()
+			return func() bool { _, err := verifyClientRequest(w, r); return err == nil }
+		}},
+		{"subprotocol-preferences", func(n int) func() bool {
+			r := newRequest()
+			r.Header.Set("Sec-WebSocket-Protocol", strings.Repeat("other,", n)+"Echo,FOO")
+			return func() bool { return selectSubprotocol(r, []string{"missing", "foo", "echo"}) == "FOO" }
+		}},
+		{"extension-names", func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", strings.Repeat("x,", n)+"permessage-deflate")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionNoContextTakeover)
+				return ok && copts != nil
+			}
+		}},
+		{"rejected-deflate-offers", func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", strings.Repeat("permessage-deflate;unknown,", n)+"permessage-deflate")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionNoContextTakeover)
+				return ok && copts != nil
+			}
+		}},
+		{"rejected-deflate-parameters", func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", "permessage-deflate;"+strings.Repeat("client_no_context_takeover;", n)+"unknown")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionNoContextTakeover)
+				return !ok && copts == nil
+			}
+		}},
+		{"compression-disabled", func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", strings.Repeat("x,", n)+"permessage-deflate")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionDisabled)
+				return !ok && copts == nil
+			}
+		}},
+		{"client-response", func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Connection", strings.Repeat("keep-alive,", n)+"Upgrade")
+			h.Set("Upgrade", strings.Repeat("other,", n)+"websocket")
+			h.Set("Sec-WebSocket-Accept", secWebSocketAccept(key))
+			h.Set("Sec-WebSocket-Extensions", "permessage-deflate; server_no_context_takeover")
+			resp := &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: h}
+			opts := &DialOptions{}
+			copts := CompressionNoContextTakeover.opts()
+			return func() bool {
+				result, err := verifyServerResponse(opts, copts, key, resp)
+				return err == nil && result != nil
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			measure := func(n int) (allocs, bytes uint64) {
+				run := tc.prepare(n)
+				if !run() {
+					t.Fatal("unexpected handshake result")
+				}
+				for round := 0; round < rounds; round++ {
+					var before, after runtime.MemStats
+					runtime.ReadMemStats(&before)
+					for i := 0; i < runs; i++ {
+						if !run() {
+							t.Fatal("unexpected handshake result")
+						}
+					}
+					runtime.ReadMemStats(&after)
+					if delta := after.Mallocs - before.Mallocs; round == 0 || delta < allocs {
+						allocs = delta
+					}
+					if delta := after.TotalAlloc - before.TotalAlloc; round == 0 || delta < bytes {
+						bytes = delta
+					}
+				}
+				return allocs, bytes
+			}
+			smallAllocs, smallBytes := measure(2)
+			largeAllocs, largeBytes := measure(1024)
+			// Allow less than one extra byte per added token.
+			if largeAllocs > smallAllocs+3*runs || largeBytes > smallBytes+512*runs {
+				t.Errorf("allocations grow with token count: 2 tokens = %d allocs, %d bytes; 1024 tokens = %d allocs, %d bytes (per %d runs)",
+					smallAllocs, smallBytes, largeAllocs, largeBytes, runs)
+			}
 		})
 	}
 }

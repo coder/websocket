@@ -284,18 +284,18 @@ func selectDeflate(extensions iter.Seq[websocketExtension], mode CompressionMode
 		// We used to implement x-webkit-deflate-frame too for Safari but Safari has bugs...
 		// See https://github.com/coder/websocket/issues/218
 		case "permessage-deflate":
-			copts, ok := acceptDeflate(ext, mode)
-			if ok {
-				return copts, true
+			if candidate, ok := acceptDeflate(ext, mode); ok {
+				copts := candidate
+				return &copts, true
 			}
 		}
 	}
 	return nil, false
 }
 
-func acceptDeflate(ext websocketExtension, mode CompressionMode) (*compressionOptions, bool) {
-	copts := mode.opts()
-	for p := range ext.params {
+func acceptDeflate(ext websocketExtension, mode CompressionMode) (compressionOptions, bool) {
+	copts := *mode.opts()
+	for p := range ext.params() {
 		switch p {
 		case "client_no_context_takeover":
 			copts.clientNoContextTakeover = true
@@ -312,7 +312,7 @@ func acceptDeflate(ext websocketExtension, mode CompressionMode) (*compressionOp
 			// We can't adjust the deflate window, but decoding with a larger window is acceptable.
 			continue
 		}
-		return nil, false
+		return compressionOptions{}, false
 	}
 	return copts, true
 }
@@ -327,25 +327,34 @@ func headerContainsTokenIgnoreCase(h http.Header, key, token string) bool {
 }
 
 type websocketExtension struct {
-	name   string
-	params iter.Seq[string]
+	name      string
+	rawParams string
+	// A trailing semicolon yields an empty parameter; no semicolon yields none.
+	hasParams bool
+}
+
+func (ext websocketExtension) params() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if !ext.hasParams {
+			return
+		}
+		for p := range strings.SplitSeq(ext.rawParams, ";") {
+			if !yield(strings.TrimSpace(p)) {
+				return
+			}
+		}
+	}
 }
 
 func websocketExtensions(h http.Header) iter.Seq[websocketExtension] {
 	return func(yield func(websocketExtension) bool) {
 		for token := range headerTokens(h, "Sec-WebSocket-Extensions") {
 			name, rawParams, hasParams := strings.Cut(token, ";")
-			params := func(yieldParam func(string) bool) {
-				if !hasParams {
-					return
-				}
-				for param := range strings.SplitSeq(rawParams, ";") {
-					if !yieldParam(strings.TrimSpace(param)) {
-						return
-					}
-				}
-			}
-			if !yield(websocketExtension{name: strings.TrimSpace(name), params: params}) {
+			if !yield(websocketExtension{
+				name:      strings.TrimSpace(name),
+				rawParams: rawParams,
+				hasParams: hasParams,
+			}) {
 				return
 			}
 		}

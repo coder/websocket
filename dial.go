@@ -337,7 +337,7 @@ func verifyServerExtensions(copts *compressionOptions, h http.Header) (*compress
 	_copts := *copts
 	copts = &_copts
 
-	for p := range ext.params {
+	for p := range ext.params() {
 		switch p {
 		case "client_no_context_takeover":
 			copts.clientNoContextTakeover = true
