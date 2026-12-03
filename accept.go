@@ -265,14 +265,24 @@ func match(pattern, s string) (bool, error) {
 }
 
 func selectSubprotocol(r *http.Request, subprotocols []string) string {
-	for _, sp := range subprotocols {
-		for cp := range headerTokens(r.Header, "Sec-WebSocket-Protocol") {
+	if len(subprotocols) == 0 {
+		return ""
+	}
+	var selected string
+	for cp := range headerTokens(r.Header, "Sec-WebSocket-Protocol") {
+		for i, sp := range subprotocols {
 			if strings.EqualFold(sp, cp) {
-				return cp
+				if i == 0 {
+					return cp
+				}
+				selected = cp
+				// Only a higher server preference can displace this match.
+				subprotocols = subprotocols[:i]
+				break
 			}
 		}
 	}
-	return ""
+	return selected
 }
 
 func selectDeflate(extensions iter.Seq[websocketExtension], mode CompressionMode) (*compressionOptions, bool) {
