@@ -339,7 +339,8 @@ func headerContainsTokenIgnoreCase(h http.Header, key, token string) bool {
 type websocketExtension struct {
 	name      string
 	rawParams string
-	// A trailing semicolon yields an empty parameter; no semicolon yields none.
+	// Both "name" and "name;" leave rawParams empty. Keep the distinction
+	// so validation rejects the empty parameter in "name;".
 	hasParams bool
 }
 
