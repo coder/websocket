@@ -287,6 +287,21 @@ func (c *Conn) readFramePayload(ctx context.Context, p []byte) (_ int, err error
 	return n, nil
 }
 
+func (c *Conn) discardFramePayload(ctx context.Context, n int64) (err error) {
+	timeoutSet, err := c.prepareRead(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.finishRead(ctx, &err, timeoutSet)
+
+	_, err = io.CopyN(io.Discard, c.br, n)
+	if err != nil {
+		return fmt.Errorf("failed to read frame payload: %w", err)
+	}
+
+	return nil
+}
+
 func (c *Conn) handleControl(ctx context.Context, h header) (err error) {
 	if h.payloadLength < 0 || h.payloadLength > maxControlPayload {
 		err := fmt.Errorf("received control frame payload with invalid length: %d", h.payloadLength)
