@@ -332,16 +332,32 @@ func verifyServerExtensions(copts *compressionOptions, h http.Header) (*compress
 	_copts := *copts
 	copts = &_copts
 
+	var seen uint8
 	for p := range ext.params() {
 		switch p {
 		case "client_no_context_takeover":
+			if seen&deflateParamClientNoContextTakeover != 0 {
+				return nil, fmt.Errorf("duplicate permessage-deflate parameter: %q", p)
+			}
+			seen |= deflateParamClientNoContextTakeover
 			copts.clientNoContextTakeover = true
 			continue
 		case "server_no_context_takeover":
+			if seen&deflateParamServerNoContextTakeover != 0 {
+				return nil, fmt.Errorf("duplicate permessage-deflate parameter: %q", p)
+			}
+			seen |= deflateParamServerNoContextTakeover
 			copts.serverNoContextTakeover = true
 			continue
 		}
-		if strings.HasPrefix(p, "server_max_window_bits=") {
+		if v, ok := strings.CutPrefix(p, "server_max_window_bits="); ok {
+			if seen&deflateParamServerMaxWindowBits != 0 {
+				return nil, fmt.Errorf("duplicate permessage-deflate parameter: %q", p)
+			}
+			if !validDeflateWindowBits(v) {
+				return nil, fmt.Errorf("invalid permessage-deflate parameter: %q", p)
+			}
+			seen |= deflateParamServerMaxWindowBits
 			// We can't adjust the deflate window, but decoding with a larger window is acceptable.
 			continue
 		}
