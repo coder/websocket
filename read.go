@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -285,6 +286,30 @@ func (c *Conn) readFramePayload(ctx context.Context, p []byte) (_ int, err error
 	}
 
 	return n, nil
+}
+
+func (c *Conn) discardFramePayload(ctx context.Context, n int64) (err error) {
+	if n <= 0 {
+		return nil
+	}
+
+	timeoutSet, err := c.prepareRead(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.finishRead(ctx, &err, timeoutSet)
+
+	// Discard leaves any error returned with the last payload bytes in c.br for
+	// the next read.
+	for n > 0 {
+		d, err := c.br.Discard(int(min(n, math.MaxInt)))
+		n -= int64(d)
+		if err != nil {
+			return fmt.Errorf("failed to read frame payload: %w", err)
+		}
+	}
+
+	return nil
 }
 
 func (c *Conn) handleControl(ctx context.Context, h header) (err error) {

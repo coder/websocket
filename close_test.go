@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 	"unicode/utf8"
 
 	"github.com/coder/websocket/internal/test/assert"
@@ -405,6 +406,84 @@ func TestCloseAnswersPingBeforePeerClose(t *testing.T) {
 				assert.Success(t, <-peerErr)
 				if readErr != nil {
 					assert.Equal(t, "read close status", StatusNormalClosure, CloseStatus(<-readErr))
+				}
+			})
+		})
+	}
+}
+
+func TestCloseDiscardTimeout(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		beforeClose bool
+	}{
+		{name: "unreadMessage", beforeClose: true},
+		{name: "messageDuringClose", beforeClose: false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				connSide, peerSide := net.Pipe()
+				defer connSide.Close()
+				defer peerSide.Close()
+
+				c := newConn(connConfig{
+					rwc:    connSide,
+					client: true,
+					br:     bufio.NewReader(connSide),
+					bw:     bufio.NewWriter(connSide),
+				})
+				defer c.CloseNow()
+
+				peerReader := bufio.NewReader(peerSide)
+				peerWriter := bufio.NewWriter(peerSide)
+				buf := make([]byte, 8)
+
+				writePartialFrame := func() error {
+					// Write fewer bytes than declared so the discard read blocks.
+					h := header{fin: true, opcode: opBinary, payloadLength: 5}
+					err := writeFrameHeader(h, peerWriter, buf)
+					if err != nil {
+						return err
+					}
+					_, err = peerWriter.WriteString("ab")
+					if err != nil {
+						return err
+					}
+					return peerWriter.Flush()
+				}
+
+				if tc.beforeClose {
+					writeErr := xsync.Go(writePartialFrame)
+					_, _, err := c.Reader(context.Background())
+					assert.Success(t, err)
+					assert.Success(t, <-writeErr)
+				}
+
+				closeErr := xsync.Go(func() error {
+					return c.Close(StatusNormalClosure, "")
+				})
+				h, err := readFrameHeader(peerReader, buf)
+				assert.Success(t, err)
+				assert.Equal(t, "opcode", opClose, h.opcode)
+				_, err = io.CopyN(io.Discard, peerReader, h.payloadLength)
+				assert.Success(t, err)
+
+				if !tc.beforeClose {
+					assert.Success(t, writePartialFrame())
+				}
+
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				select {
+				case err := <-closeErr:
+					assert.ErrorIs(t, context.DeadlineExceeded, err)
+				default:
+					t.Fatal("Close has not returned after 5s")
 				}
 			})
 		})
