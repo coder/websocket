@@ -3,13 +3,20 @@
 package websocket
 
 import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"fmt"
 	"io"
 	"math"
+	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"unicode/utf8"
 
 	"github.com/coder/websocket/internal/test/assert"
+	"github.com/coder/websocket/internal/xsync"
 )
 
 func TestCloseError(t *testing.T) {
@@ -293,6 +300,113 @@ func TestCloseStatus(t *testing.T) {
 
 			act := CloseStatus(tc.in)
 			assert.Equal(t, "close status", tc.exp, act)
+		})
+	}
+}
+
+func TestCloseAnswersPingBeforePeerClose(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name string
+		read func(c *Conn) <-chan error
+	}{
+		{name: "closeOnly"},
+		{name: "closeRead", read: func(c *Conn) <-chan error {
+			c.CloseRead(context.Background())
+			return nil
+		}},
+		{name: "read", read: func(c *Conn) <-chan error {
+			return xsync.Go(func() error {
+				_, _, err := c.Read(context.Background())
+				return err
+			})
+		}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				serverSide, peerSide := net.Pipe()
+				defer serverSide.Close()
+				defer peerSide.Close()
+
+				c := newConn(connConfig{
+					rwc: serverSide,
+					br:  bufio.NewReader(serverSide),
+					bw:  bufio.NewWriter(serverSide),
+				})
+				defer c.CloseNow()
+
+				var readErr <-chan error
+				if tc.read != nil {
+					readErr = tc.read(c)
+					// Let the reader take the read lock before Close runs so Close
+					// does not read the ping itself.
+					synctest.Wait()
+				}
+
+				peerErr := xsync.Go(func() error {
+					br := bufio.NewReader(peerSide)
+					bw := bufio.NewWriter(peerSide)
+					buf := make([]byte, 8)
+
+					readFrame := func() (header, []byte, error) {
+						h, err := readFrameHeader(br, buf)
+						if err != nil {
+							return h, nil, err
+						}
+						p := make([]byte, h.payloadLength)
+						_, err = io.ReadFull(br, p)
+						return h, p, err
+					}
+					writeFrame := func(op opcode, p []byte) error {
+						// The server Conn rejects unmasked frames. A zero
+						// mask key leaves p unchanged.
+						h := header{fin: true, opcode: op, payloadLength: int64(len(p)), masked: true}
+						err := writeFrameHeader(h, bw, buf)
+						if err != nil {
+							return err
+						}
+						_, err = bw.Write(p)
+						if err != nil {
+							return err
+						}
+						return bw.Flush()
+					}
+
+					h, _, err := readFrame()
+					if err != nil {
+						return err
+					}
+					if h.opcode != opClose {
+						return fmt.Errorf("expected close frame, got opcode %v", h.opcode)
+					}
+
+					err = writeFrame(opPing, []byte("hi"))
+					if err != nil {
+						return err
+					}
+					h, p, err := readFrame()
+					if err != nil {
+						return err
+					}
+					if h.opcode != opPong || string(p) != "hi" {
+						return fmt.Errorf("expected pong with payload %q, got opcode %v with %q", "hi", h.opcode, p)
+					}
+
+					closePayload := make([]byte, 2)
+					binary.BigEndian.PutUint16(closePayload, uint16(StatusNormalClosure))
+					return writeFrame(opClose, closePayload)
+				})
+
+				assert.Success(t, c.Close(StatusNormalClosure, ""))
+				assert.Success(t, <-peerErr)
+				if readErr != nil {
+					assert.Equal(t, "read close status", StatusNormalClosure, CloseStatus(<-readErr))
+				}
+			})
 		})
 	}
 }

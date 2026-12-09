@@ -309,7 +309,8 @@ func (c *Conn) writeFrame(ctx context.Context, fin bool, flate bool, opcode opco
 	c.closeStateMu.Lock()
 	closeSentErr := c.closeSentErr
 	c.closeStateMu.Unlock()
-	if closeSentErr != nil {
+	// Pongs may still be sent after our close frame (RFC 6455 section 5.5.2).
+	if closeSentErr != nil && opcode != opPong {
 		return 0, net.ErrClosed
 	}
 
