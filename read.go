@@ -84,8 +84,8 @@ func (c *Conn) CloseRead(ctx context.Context) context.Context {
 		// Close cannot be used here, because it waits for this goroutine to
 		// exit.
 		if c.casClosing() {
-			// A concurrent Close is closing the connection. The deferred
-			// close must not run before that Close's handshake is done.
+			// Wait for the other closer to close the connection so the deferred
+			// c.close does not run during a close handshake.
 			<-c.closed
 			return
 		}

@@ -841,10 +841,6 @@ func TestConcurrentClosePing(t *testing.T) {
 func TestCloseReadDataMessage(t *testing.T) {
 	t.Parallel()
 
-	// In a synctest bubble the clock advances only while every goroutine is
-	// blocked, so a close that is still pending after synctest.Wait is
-	// waiting on a timer.
-
 	t.Run("closesConn", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -881,13 +877,14 @@ func TestCloseReadDataMessage(t *testing.T) {
 			closeErr := xsync.Go(func() error {
 				return c1.Close(websocket.StatusNormalClosure, "")
 			})
-			// Close stays blocked writing its close frame until c2 reads,
-			// so the CloseRead goroutine reads the data message during
-			// Close.
+			// Close blocks writing its close frame until c2 reads, so CloseRead
+			// receives the data message during Close.
 			synctest.Wait()
 
 			err := c2.Write(context.Background(), websocket.MessageText, []byte("x"))
 			assert.Success(t, err)
+			// Let CloseRead reach casClosing before c2.Read lets Close finish.
+			synctest.Wait()
 			_, _, err = c2.Read(context.Background())
 			assert.Success(t, assertCloseStatus(websocket.StatusNormalClosure, err))
 
