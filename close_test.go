@@ -477,9 +477,6 @@ func TestCloseDiscardTimeout(t *testing.T) {
 					assert.Success(t, writePartialFrame())
 				}
 
-				// Bubble time advances only while every goroutine is
-				// blocked. If Close has not returned after Wait, it is
-				// still blocked past its 5s timeout.
 				time.Sleep(5 * time.Second)
 				synctest.Wait()
 				select {

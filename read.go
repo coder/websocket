@@ -299,8 +299,8 @@ func (c *Conn) discardFramePayload(ctx context.Context, n int64) (err error) {
 	}
 	defer c.finishRead(ctx, &err, timeoutSet)
 
-	// Use Discard rather than io.CopyN so an error returned with the last
-	// payload bytes stays in c.br for the next read.
+	// Discard leaves any error returned with the last payload bytes in c.br for
+	// the next read.
 	for n > 0 {
 		d, err := c.br.Discard(int(min(n, math.MaxInt)))
 		n -= int64(d)
