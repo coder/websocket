@@ -419,9 +419,7 @@ func TestCloseDiscardTimeout(t *testing.T) {
 		name        string
 		beforeClose bool
 	}{
-		// Discards the unread payload of the message's current frame.
 		{name: "unreadMessage", beforeClose: true},
-		// Discards a data frame received after sending the close frame.
 		{name: "messageDuringClose", beforeClose: false},
 	}
 
@@ -445,9 +443,8 @@ func TestCloseDiscardTimeout(t *testing.T) {
 				peerWriter := bufio.NewWriter(peerSide)
 				buf := make([]byte, 8)
 
-				// Write fewer payload bytes than the header declares so the
-				// discard read blocks waiting for the rest.
 				writePartialFrame := func() error {
+					// Write fewer bytes than declared so the discard read blocks.
 					h := header{fin: true, opcode: opBinary, payloadLength: 5}
 					err := writeFrameHeader(h, peerWriter, buf)
 					if err != nil {
@@ -480,9 +477,9 @@ func TestCloseDiscardTimeout(t *testing.T) {
 					assert.Success(t, writePartialFrame())
 				}
 
-				// Advance the bubble clock by Close's 5s wait; once all
-				// goroutines are durably blocked, Close must have returned
-				// instead of staying blocked on the discard read.
+				// Bubble time advances only while every goroutine is
+				// blocked. If Close has not returned after Wait, it is
+				// still blocked past its 5s timeout.
 				time.Sleep(5 * time.Second)
 				synctest.Wait()
 				select {
