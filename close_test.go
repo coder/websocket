@@ -4,6 +4,7 @@ package websocket
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -11,10 +12,11 @@ import (
 	"net"
 	"strings"
 	"testing"
-	"time"
+	"testing/synctest"
 	"unicode/utf8"
 
 	"github.com/coder/websocket/internal/test/assert"
+	"github.com/coder/websocket/internal/xsync"
 )
 
 func TestCloseError(t *testing.T) {
@@ -302,98 +304,109 @@ func TestCloseStatus(t *testing.T) {
 	}
 }
 
-// TestCloseAnswersPingBeforePeerClose verifies that a ping already on the
-// wire after we send Close is answered with a pong, and that Close still
-// reads the peer's close frame (RFC 6455 section 5.5.2 and 7.1.2).
 func TestCloseAnswersPingBeforePeerClose(t *testing.T) {
 	t.Parallel()
 
-	serverSide, peerSide := net.Pipe()
-	defer serverSide.Close()
-	defer peerSide.Close()
-
-	c := newConn(connConfig{
-		rwc: serverSide,
-		br:  bufio.NewReader(serverSide),
-		bw:  bufio.NewWriter(serverSide),
-	})
-
-	type peerResult struct {
-		gotPong     bool
-		pongPayload string
-		err         error
+	testCases := []struct {
+		name string
+		read func(c *Conn) <-chan error
+	}{
+		{name: "closeOnly"},
+		{name: "closeRead", read: func(c *Conn) <-chan error {
+			c.CloseRead(context.Background())
+			return nil
+		}},
+		{name: "read", read: func(c *Conn) <-chan error {
+			return xsync.Go(func() error {
+				_, _, err := c.Read(context.Background())
+				return err
+			})
+		}},
 	}
-	peerDone := make(chan peerResult, 1)
-	go func() {
-		var res peerResult
-		defer func() { peerDone <- res }()
 
-		br := bufio.NewReader(peerSide)
-		bw := bufio.NewWriter(peerSide)
-		buf := make([]byte, 8)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				serverSide, peerSide := net.Pipe()
+				defer serverSide.Close()
+				defer peerSide.Close()
 
-		readFrame := func() (header, []byte, error) {
-			h, err := readFrameHeader(br, buf)
-			if err != nil {
-				return h, nil, err
-			}
-			p := make([]byte, h.payloadLength)
-			_, err = io.ReadFull(br, p)
-			return h, p, err
-		}
-		writeFrame := func(op opcode, p []byte) error {
-			// Client frames must be masked; a zero key leaves the payload as is.
-			h := header{fin: true, opcode: op, payloadLength: int64(len(p)), masked: true}
-			if err := writeFrameHeader(h, bw, buf); err != nil {
-				return err
-			}
-			if _, err := bw.Write(p); err != nil {
-				return err
-			}
-			return bw.Flush()
-		}
+				c := newConn(connConfig{
+					rwc: serverSide,
+					br:  bufio.NewReader(serverSide),
+					bw:  bufio.NewWriter(serverSide),
+				})
+				defer c.CloseNow()
 
-		h, _, err := readFrame()
-		if err != nil {
-			res.err = err
-			return
-		}
-		if h.opcode != opClose {
-			res.err = fmt.Errorf("expected close frame, got opcode %v", h.opcode)
-			return
-		}
+				var readErr <-chan error
+				if tc.read != nil {
+					readErr = tc.read(c)
+					// Let the reader take the read lock before Close runs so Close
+					// does not read the ping itself.
+					synctest.Wait()
+				}
 
-		// The peer had already queued a ping before it read our close.
-		if res.err = writeFrame(opPing, []byte("hi")); res.err != nil {
-			return
-		}
+				peerErr := xsync.Go(func() error {
+					br := bufio.NewReader(peerSide)
+					bw := bufio.NewWriter(peerSide)
+					buf := make([]byte, 8)
 
-		h, p, err := readFrame()
-		if err != nil {
-			res.err = err
-			return
-		}
-		if h.opcode != opPong {
-			res.err = fmt.Errorf("expected pong frame, got opcode %v", h.opcode)
-			return
-		}
-		res.gotPong = true
-		res.pongPayload = string(p)
+					readFrame := func() (header, []byte, error) {
+						h, err := readFrameHeader(br, buf)
+						if err != nil {
+							return h, nil, err
+						}
+						p := make([]byte, h.payloadLength)
+						_, err = io.ReadFull(br, p)
+						return h, p, err
+					}
+					writeFrame := func(op opcode, p []byte) error {
+						// The server Conn rejects unmasked frames. A zero
+						// mask key leaves p unchanged.
+						h := header{fin: true, opcode: op, payloadLength: int64(len(p)), masked: true}
+						err := writeFrameHeader(h, bw, buf)
+						if err != nil {
+							return err
+						}
+						_, err = bw.Write(p)
+						if err != nil {
+							return err
+						}
+						return bw.Flush()
+					}
 
-		closePayload := make([]byte, 2)
-		binary.BigEndian.PutUint16(closePayload, uint16(StatusNormalClosure))
-		res.err = writeFrame(opClose, closePayload)
-	}()
+					h, _, err := readFrame()
+					if err != nil {
+						return err
+					}
+					if h.opcode != opClose {
+						return fmt.Errorf("expected close frame, got opcode %v", h.opcode)
+					}
 
-	err := c.Close(StatusNormalClosure, "")
-	assert.Success(t, err)
+					err = writeFrame(opPing, []byte("hi"))
+					if err != nil {
+						return err
+					}
+					h, p, err := readFrame()
+					if err != nil {
+						return err
+					}
+					if h.opcode != opPong || string(p) != "hi" {
+						return fmt.Errorf("expected pong with payload %q, got opcode %v with %q", "hi", h.opcode, p)
+					}
 
-	select {
-	case res := <-peerDone:
-		assert.Success(t, res.err)
-		assert.Equal(t, "got pong", true, res.gotPong)
-		assert.Equal(t, "pong payload", "hi", res.pongPayload)
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for peer")
+					closePayload := make([]byte, 2)
+					binary.BigEndian.PutUint16(closePayload, uint16(StatusNormalClosure))
+					return writeFrame(opClose, closePayload)
+				})
+
+				assert.Success(t, c.Close(StatusNormalClosure, ""))
+				assert.Success(t, <-peerErr)
+				if readErr != nil {
+					assert.Equal(t, "read close status", StatusNormalClosure, CloseStatus(<-readErr))
+				}
+			})
+		})
 	}
 }
