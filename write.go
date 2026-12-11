@@ -115,6 +115,9 @@ func (c *Conn) write(ctx context.Context, typ MessageType, p []byte) (int, error
 }
 
 func (mw *msgWriter) reset(ctx context.Context, typ MessageType) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("failed to acquire lock: %w", err)
+	}
 	err := mw.mu.lock(ctx)
 	if err != nil {
 		return err
