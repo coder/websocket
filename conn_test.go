@@ -26,6 +26,17 @@ import (
 	"github.com/coder/websocket/wsjson"
 )
 
+func TestWriterCanceledContext(t *testing.T) {
+	tt, c, _ := newConnTest(t, nil, nil)
+	ctx, cancel := context.WithCancel(tt.ctx)
+	cancel()
+
+	for range 64 {
+		_, err := c.Writer(ctx, websocket.MessageText)
+		assert.ErrorIs(t, context.Canceled, err)
+	}
+}
+
 func TestConn(t *testing.T) {
 	t.Parallel()
 
