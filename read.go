@@ -196,6 +196,11 @@ func (c *Conn) readLoop(ctx context.Context) (header, error) {
 		if !c.client && !h.masked {
 			return header{}, errors.New("received unmasked frame from client")
 		}
+		if c.client && h.masked {
+			err := errors.New("received masked frame from server")
+			c.writeError(StatusProtocolError, err)
+			return header{}, err
+		}
 
 		switch h.opcode {
 		case opClose, opPing, opPong:
