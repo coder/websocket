@@ -30,6 +30,7 @@ go get github.com/coder/websocket
 - [Ping pong](https://pkg.go.dev/github.com/coder/websocket#Conn.Ping) API
 - [RFC 7692](https://tools.ietf.org/html/rfc7692) permessage-deflate compression
 - [CloseRead](https://pkg.go.dev/github.com/coder/websocket#Conn.CloseRead) helper for write only connections
+- [wstest.Pipe](https://pkg.go.dev/github.com/coder/websocket/wstest#Pipe) for native Go tests without a listener
 - Compile to [Wasm](https://pkg.go.dev/github.com/coder/websocket#hdr-Wasm)
 
 ## Roadmap
@@ -37,7 +38,6 @@ go get github.com/coder/websocket
 See GitHub issues for minor issues but the major future enhancements are:
 
 - [ ] Perfect examples [#217](https://github.com/coder/websocket/issues/217)
-- [ ] wstest.Pipe for in memory testing [#340](https://github.com/coder/websocket/issues/340)
 - [ ] Ping pong heartbeat helper [#267](https://github.com/coder/websocket/issues/267)
 - [ ] Ping pong instrumentation callbacks [#246](https://github.com/coder/websocket/issues/246)
 - [ ] Graceful shutdown helpers [#209](https://github.com/coder/websocket/issues/209)
