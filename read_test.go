@@ -20,11 +20,17 @@ func TestReadMessageCompletion(t *testing.T) {
 		name    string
 		payload []byte
 		flate   bool
+		split   int
 	}{
-		{"plain", []byte("Hello"), false},
+		{"plain", []byte("Hello"), false, 4},
 		// RFC 7692 sections 7.2.3.1 and 7.2.3.4 encode the same message.
-		{"deflate", []byte{0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00}, true},
-		{"deflateBFINAL", []byte{0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00}, true},
+		{"deflate", []byte{0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00}, true, 6},
+		{"deflateBFINAL", []byte{0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00}, true, 7},
+		// Two stored blocks with BFINAL set, followed by the empty flush header.
+		{"deflateTwoStreams", []byte{
+			1, 2, 0, 0xfd, 0xff, 'H', 'e',
+			1, 3, 0, 0xfc, 0xff, 'l', 'l', 'o', 0,
+		}, true, 7},
 	} {
 		for _, client := range []bool{false, true} {
 			for _, reader := range []bool{false, true} {
@@ -43,7 +49,8 @@ func TestReadMessageCompletion(t *testing.T) {
 						}
 						return append(b, data...)
 					}
-					split := len(payload) - 1
+					split := encoding.split
+					remaining := len(payload) - split
 					fragment := func(last []byte) []byte {
 						return append(frame(first, split, payload[:split]), last...)
 					}
@@ -57,10 +64,10 @@ func TestReadMessageCompletion(t *testing.T) {
 						{"partialContinuationHeader", fragment([]byte{0x80}), false},
 						{"missingPayload", frame(first|0x80, len(payload), nil), false},
 						{"partialPayload", frame(first|0x80, len(payload), payload[:split]), false},
-						{"missingContinuationPayload", fragment(frame(0x80, 1, nil)), false},
-						{"partialContinuationPayload", fragment(frame(0x80, 2, payload[split:])), false},
+						{"missingContinuationPayload", fragment(frame(0x80, remaining, nil)), false},
+						{"partialContinuationPayload", fragment(frame(0x80, remaining+1, payload[split:])), false},
 						{"complete", frame(first|0x80, len(payload), payload), true},
-						{"completeFragmented", fragment(frame(0x80, 1, payload[split:])), true},
+						{"completeFragmented", fragment(frame(0x80, remaining, payload[split:])), true},
 						{"emptyFinalFragment", append(frame(first, len(payload), payload), frame(0x80, 0, nil)...), true},
 					} {
 						t.Run(tc.name, func(t *testing.T) {

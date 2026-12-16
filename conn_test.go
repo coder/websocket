@@ -64,10 +64,104 @@ func TestConn(t *testing.T) {
 	t.Run("badClose", func(t *testing.T) {
 		tt, c1, c2 := newConnTest(t, nil, nil)
 
-		c2.CloseRead(tt.ctx)
+		readErr := xsync.Go(func() error {
+			_, _, err := c2.Read(tt.ctx)
+			return err
+		})
 
 		err := c1.Close(-1, "")
-		assert.Contains(t, err, "failed to marshal close frame: status code StatusCode(-1) cannot be set")
+		assert.Equal(t, "close error", "websocket: invalid close status code StatusCode(-1), replaced with StatusInternalError", err.Error())
+
+		assert.Success(t, assertCloseStatus(websocket.StatusInternalError, <-readErr))
+	})
+
+	t.Run("noStatusClose", func(t *testing.T) {
+		tt, c1, c2 := newConnTest(t, nil, nil)
+
+		readErr := xsync.Go(func() error {
+			_, _, err := c2.Read(tt.ctx)
+			return err
+		})
+
+		assert.Success(t, c1.Close(websocket.StatusNoStatusRcvd, "dropped"))
+		peerErr := <-readErr
+		ce, ok := errors.AsType[websocket.CloseError](peerErr)
+		if !ok {
+			t.Fatalf("peer did not receive a close frame: %v", peerErr)
+		}
+		assert.Equal(t, "peer close error", websocket.CloseError{Code: websocket.StatusNoStatusRcvd}, ce)
+	})
+
+	t.Run("closeReason", func(t *testing.T) {
+		t.Parallel()
+
+		const code websocket.StatusCode = 4000
+		ascii := strings.Repeat("x", 123)
+		testCases := []struct {
+			name      string
+			reason    string
+			want      string
+			truncated bool
+		}{
+			{name: "max", reason: ascii, want: ascii},
+			{name: "overMax", reason: ascii + "xyz", want: ascii, truncated: true},
+			{name: "twoByteSplit", reason: ascii[:122] + "é", want: ascii[:122], truncated: true},
+			{name: "fourByteSplit", reason: strings.Repeat("😀", 40), want: strings.Repeat("😀", 30), truncated: true},
+			{name: "invalidUTF8", reason: "bad \xff\xfe reason", want: "bad \uFFFD reason"},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				tt, c1, c2 := newConnTest(t, nil, nil)
+
+				readErr := xsync.Go(func() error {
+					_, _, err := c2.Read(tt.ctx)
+					return err
+				})
+
+				err := c1.Close(code, tc.reason)
+				if !tc.truncated {
+					assert.Success(t, err)
+				} else {
+					assert.ErrorIs(t, websocket.ErrCloseReasonTruncated, err)
+					assert.Equal(t, "close error", fmt.Sprintf("websocket: close reason truncated from %d to %d bytes", len(tc.reason), len(tc.want)), err.Error())
+				}
+
+				peerErr := <-readErr
+				ce, ok := errors.AsType[websocket.CloseError](peerErr)
+				if !ok {
+					t.Fatalf("peer did not receive a close frame: %v", peerErr)
+				}
+				assert.Equal(t, "peer close error", websocket.CloseError{Code: code, Reason: tc.want}, ce)
+			})
+		}
+	})
+
+	t.Run("closeReasonTruncatedWithWriteError", func(t *testing.T) {
+		_, c1, c2 := newConnTest(t, nil, nil)
+
+		assert.Success(t, c2.CloseNow())
+
+		err := c1.Close(websocket.StatusNormalClosure, strings.Repeat("x", 124))
+		assert.ErrorIs(t, io.ErrClosedPipe, err)
+		assert.Equal(t, "reports truncation", false, errors.Is(err, websocket.ErrCloseReasonTruncated))
+	})
+
+	t.Run("writeErrorReasonTruncated", func(t *testing.T) {
+		tt, c1, c2 := newConnTest(t, nil, nil)
+
+		_ = c1.CloseRead(tt.ctx)
+		readErr := xsync.Go(func() error {
+			_, _, err := c2.Read(tt.ctx)
+			return err
+		})
+
+		c1.WriteError(websocket.StatusProtocolError, errors.New(strings.Repeat("x", 124)))
+		peerErr := <-readErr
+		ce, ok := errors.AsType[websocket.CloseError](peerErr)
+		if !ok {
+			t.Fatalf("peer did not receive a close frame: %v", peerErr)
+		}
+		assert.Equal(t, "peer close error", websocket.CloseError{Code: websocket.StatusProtocolError, Reason: strings.Repeat("x", 123)}, ce)
 	})
 
 	t.Run("ping", func(t *testing.T) {
@@ -459,15 +553,25 @@ func TestWasm(t *testing.T) {
 	}))
 	defer s.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "go", "test", "-exec=wasmbrowsertest", ".", "-v")
-	cmd.Env = append(cleanEnv(os.Environ()), "GOOS=js", "GOARCH=wasm", fmt.Sprintf("WS_ECHO_SERVER_URL=%v", s.URL))
+	// Chrome's first start on a fresh CI runner can exceed the 20s that
+	// wasmbrowsertest allows. No wasm test has run by then, so retrying is safe.
+	const chromeStartTimeout = "websocket url timeout reached"
+	const attempts = 3
+	for attempt := 1; attempt <= attempts; attempt++ {
+		cmd := exec.CommandContext(ctx, "go", "test", "-exec=wasmbrowsertest", ".", "-v")
+		cmd.Env = append(cleanEnv(os.Environ()), "GOOS=js", "GOARCH=wasm", fmt.Sprintf("WS_ECHO_SERVER_URL=%v", s.URL))
 
-	b, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("wasm test binary failed: %v:\n%s", err, b)
+		b, err := cmd.CombinedOutput()
+		if err == nil {
+			return
+		}
+		if attempt == attempts || ctx.Err() != nil || !bytes.Contains(b, []byte(chromeStartTimeout)) {
+			t.Fatalf("wasm test binary failed: %v:\n%s", err, b)
+		}
+		t.Logf("attempt %d/%d: Chrome did not start in time, retrying", attempt, attempts)
 	}
 }
 

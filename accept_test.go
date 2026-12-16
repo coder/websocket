@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -561,6 +562,12 @@ func Test_selectDeflate(t *testing.T) {
 			expOK:  false,
 		},
 		{
+			name:   "permessage-deflate/empty-parameter",
+			mode:   CompressionNoContextTakeover,
+			header: "permessage-deflate;;",
+			expOK:  false,
+		},
+		{
 			name:   "permessage-deflate/unknown-parameter",
 			mode:   CompressionNoContextTakeover,
 			header: "permessage-deflate; meow, permessage-deflate; client_max_window_bits",
@@ -582,6 +589,168 @@ func Test_selectDeflate(t *testing.T) {
 			copts, ok := selectDeflate(websocketExtensions(h), tc.mode)
 			assert.Equal(t, "selected options", tc.expOK, ok)
 			assert.Equal(t, "compression options", tc.expCopts, copts)
+		})
+	}
+}
+
+func TestHeaderParsingAllocations(t *testing.T) {
+	// Allocation counters are process-wide, so this test must not run in parallel.
+	oldProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(oldProcs)
+	const (
+		key    = "dGhlIHNhbXBsZSBub25jZQ=="
+		runs   = 100
+		rounds = 3
+	)
+	newRequest := func() *http.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Sec-WebSocket-Version", "13")
+		r.Header.Set("Sec-WebSocket-Key", key)
+		return r
+	}
+
+	cases := []struct {
+		name       string
+		wantAllocs uint64
+		prepare    func(int) func() bool
+	}{
+		{"connection", 3, func(n int) func() bool {
+			r := newRequest()
+			r.Header.Set("Connection", strings.Repeat("keep-alive,", n)+"Upgrade")
+			w := httptest.NewRecorder()
+			return func() bool { _, err := verifyClientRequest(w, r); return err == nil }
+		}},
+		{"upgrade", 3, func(n int) func() bool {
+			r := newRequest()
+			r.Header.Set("Upgrade", strings.Repeat("other,", n)+"websocket")
+			w := httptest.NewRecorder()
+			return func() bool { _, err := verifyClientRequest(w, r); return err == nil }
+		}},
+		{"subprotocol-preferences", 1, func(n int) func() bool {
+			r := newRequest()
+			r.Header.Set("Sec-WebSocket-Protocol", strings.Repeat("other,", n)+"Echo,FOO")
+			return func() bool { return selectSubprotocol(r, []string{"missing", "foo", "echo"}) == "FOO" }
+		}},
+		{"extension-names", 2, func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", strings.Repeat("x,", n)+"permessage-deflate")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionNoContextTakeover)
+				return ok && copts != nil
+			}
+		}},
+		{"rejected-deflate-offers", 2, func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", strings.Repeat("permessage-deflate;unknown,", n)+"permessage-deflate")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionNoContextTakeover)
+				return ok && copts != nil
+			}
+		}},
+		{"rejected-deflate-parameters", 1, func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", "permessage-deflate;"+strings.Repeat("client_no_context_takeover;", n)+"unknown")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionNoContextTakeover)
+				return !ok && copts == nil
+			}
+		}},
+		{"compression-disabled", 0, func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Sec-WebSocket-Extensions", strings.Repeat("x,", n)+"permessage-deflate")
+			return func() bool {
+				copts, ok := selectDeflate(websocketExtensions(h), CompressionDisabled)
+				return !ok && copts == nil
+			}
+		}},
+		{"client-response", 6, func(n int) func() bool {
+			h := http.Header{}
+			h.Set("Connection", strings.Repeat("keep-alive,", n)+"Upgrade")
+			h.Set("Upgrade", strings.Repeat("other,", n)+"websocket")
+			h.Set("Sec-WebSocket-Accept", secWebSocketAccept(key))
+			h.Set("Sec-WebSocket-Extensions", "permessage-deflate; server_no_context_takeover")
+			resp := &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: h}
+			opts := &DialOptions{}
+			copts := CompressionNoContextTakeover.opts()
+			return func() bool {
+				result, err := verifyServerResponse(opts, copts, key, resp)
+				return err == nil && result != nil
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run := tc.prepare(1024)
+			if !run() {
+				t.Fatal("unexpected handshake result")
+			}
+			var allocs, bytes uint64
+			for round := 0; round < rounds; round++ {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				for i := 0; i < runs; i++ {
+					if !run() {
+						t.Fatal("unexpected handshake result")
+					}
+				}
+				runtime.ReadMemStats(&after)
+				if delta := after.Mallocs - before.Mallocs; round == 0 || delta < allocs {
+					allocs = delta
+				}
+				if delta := after.TotalAlloc - before.TotalAlloc; round == 0 || delta < bytes {
+					bytes = delta
+				}
+			}
+			if allocs != tc.wantAllocs*runs {
+				t.Errorf("got %d allocations over %d runs, want %d per run", allocs, runs, tc.wantAllocs)
+			}
+			// A token-sized slice can increase bytes without increasing the count.
+			// Allow for allocator rounding and the race build's larger allocations.
+			const maxBytesPerRun = 256
+			if bytes > maxBytesPerRun*runs {
+				t.Errorf("got %d allocated bytes over %d runs, want at most %d per run", bytes, runs, maxBytesPerRun)
+			}
+		})
+	}
+}
+
+func BenchmarkAcceptDelimiterHeaders(b *testing.B) {
+	cases := []struct {
+		name   string
+		header string
+		value  string
+	}{
+		{"connection-commas", "Connection", strings.Repeat(",", http.DefaultMaxHeaderBytes) + "Upgrade"},
+		{"extension-commas", "Sec-WebSocket-Extensions", strings.Repeat(",", http.DefaultMaxHeaderBytes)},
+		{"extension-semicolons", "Sec-WebSocket-Extensions", strings.Repeat(";", http.DefaultMaxHeaderBytes)},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.Header.Set("Connection", "Upgrade")
+			r.Header.Set("Upgrade", "websocket")
+			r.Header.Set("Sec-WebSocket-Version", "13")
+			r.Header.Set("Sec-WebSocket-Key", xrand.Base64(16))
+			r.Header.Set(tc.header, tc.value)
+
+			errHijack := errors.New("hijack error")
+			b.ReportAllocs()
+			for b.Loop() {
+				w := mockHijacker{
+					ResponseWriter: httptest.NewRecorder(),
+					hijack: func() (net.Conn, *bufio.ReadWriter, error) {
+						return nil, nil, errHijack
+					},
+				}
+				_, err := Accept(w, r, &AcceptOptions{CompressionMode: CompressionNoContextTakeover})
+				if !errors.Is(err, errHijack) {
+					b.Fatalf("expected hijack error, got %v", err)
+				}
+			}
 		})
 	}
 }

@@ -30,7 +30,7 @@ import (
 //
 // If you need a separate timeout on the Reader call and the Read itself,
 // use time.AfterFunc to cancel the context passed in.
-// See https://github.com/nhooyr/websocket/issues/87#issue-451703332
+// See https://github.com/coder/websocket/issues/87#issue-451703332
 // Most users should not need this.
 func (c *Conn) Reader(ctx context.Context) (MessageType, io.Reader, error) {
 	return c.reader(ctx)
@@ -134,7 +134,6 @@ func (mr *msgReader) resetFlate() {
 		mr.flateReader = getFlateReader(mr.flateBufio, nil)
 	}
 	mr.limitReader.r = mr.flateReader
-	mr.flateTail.Reset(deflateMessageTail)
 }
 
 func (mr *msgReader) putFlateReader() {
@@ -357,7 +356,7 @@ func (c *Conn) handleControl(ctx context.Context, h header) (err error) {
 	// writeClose as well because it may also call c.close.
 	if !closeSent {
 		c.readMu.unlock()
-		_ = c.writeClose(ce.Code, ce.Reason)
+		_ = c.writeClose(ce)
 	}
 	if !c.casClosing() {
 		c.readMu.unlock()
@@ -420,6 +419,7 @@ func (mr *msgReader) reset(ctx context.Context, h header) {
 	mr.limitReader.reset(mr.readFunc)
 
 	if mr.flate {
+		mr.flateTail.Reset(deflateMessageTail)
 		mr.resetFlate()
 	}
 
@@ -439,20 +439,24 @@ func (mr *msgReader) Read(p []byte) (n int, err error) {
 	}
 	defer mr.c.readMu.unlock()
 
-	n, err = mr.limitReader.Read(p)
-	if mr.flate && mr.flateContextTakeover() {
-		p = p[:n]
-		mr.dict.write(p)
-	}
-	if mr.flate && errors.Is(err, io.EOF) {
-		// A DEFLATE block with BFINAL set can end before the final frame.
-		// Discard its padding, but still require the complete message framing.
-		mr.flateBufio.Reset(mr.readFunc)
-		if !mr.fin || mr.payloadLength != 0 {
-			_, err = io.Copy(io.Discard, mr.readFunc)
-			if err == nil {
-				err = io.EOF
-			}
+	for {
+		n, err = mr.limitReader.Read(p)
+		if !mr.flate {
+			break
+		}
+		if mr.flateContextTakeover() {
+			mr.dict.write(p[:n])
+		}
+		if !errors.Is(err, io.EOF) || (mr.fin && mr.payloadLength == 0 && mr.flateBufio.Buffered() == 0) {
+			break
+		}
+
+		// RFC 7692 section 7.2.1 allows more blocks after BFINAL. Keep
+		// any read-ahead and the remaining read limit across streams.
+		mr.putFlateReader()
+		mr.resetFlate()
+		if n > 0 {
+			return n, nil
 		}
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) && mr.fin && mr.flate && mr.payloadLength == 0 {
