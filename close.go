@@ -187,6 +187,14 @@ func (c *Conn) closeHandshake(ce CloseError) error {
 }
 
 func (c *Conn) writeClose(ce CloseError) error {
+	// Avoid waiting on writeFrameMu if a close frame was already sent.
+	c.closeStateMu.RLock()
+	closeSent := c.closeSentErr != nil
+	c.closeStateMu.RUnlock()
+	if closeSent {
+		return nil
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
 
@@ -204,11 +212,11 @@ func (c *Conn) waitCloseHandshake() error {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
 
-	err := c.readMu.lock(ctx)
+	err := c.lockRead(ctx)
 	if err != nil {
 		return err
 	}
-	defer c.readMu.unlock()
+	defer c.unlockRead()
 
 	for i := int64(0); i < c.msgReader.payloadLength; i++ {
 		_, err := c.br.ReadByte()

@@ -59,6 +59,7 @@ type Conn struct {
 	readHeaderBuf  [8]byte
 	readControlBuf [maxControlPayload]byte
 	msgReader      *msgReader
+	pendingClose   pendingReadClose // Guarded by readMu.
 
 	// Write state.
 	msgWriter      *msgWriter
