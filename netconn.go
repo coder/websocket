@@ -2,10 +2,13 @@ package websocket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -55,14 +58,23 @@ func NetConn(ctx context.Context, c *Conn, msgType MessageType) net.Conn {
 		writeMu: newMu(c),
 	}
 
-	nc.writeCtx, nc.writeCancel = context.WithCancel(ctx)
-	nc.readCtx, nc.readCancel = context.WithCancel(ctx)
+	nc.writeCtx, nc.writeCancel = context.WithCancelCause(ctx)
+	nc.readCtx, nc.readCancel = context.WithCancelCause(ctx)
 
 	nc.writeTimer = time.AfterFunc(math.MaxInt64, func() {
+		nc.writeDeadlineMu.Lock()
+		defer nc.writeDeadlineMu.Unlock()
+		if nc.writeDeadline.IsZero() || time.Now().Before(nc.writeDeadline) {
+			return // The deadline was cleared or extended after this timer fired.
+		}
+
 		if !nc.writeMu.tryLock() {
 			// If the lock cannot be acquired, then there is an
 			// active write goroutine and so we should cancel the context.
-			nc.writeCancel()
+			// The cause lets the active write report a timeout, and the flag
+			// fails later writes until the deadline is reset.
+			nc.writeExpired.Store(1)
+			nc.writeCancel(errDeadlineExceeded)
 			return
 		}
 		defer nc.writeMu.unlock()
@@ -75,10 +87,19 @@ func NetConn(ctx context.Context, c *Conn, msgType MessageType) net.Conn {
 	}
 
 	nc.readTimer = time.AfterFunc(math.MaxInt64, func() {
+		nc.readDeadlineMu.Lock()
+		defer nc.readDeadlineMu.Unlock()
+		if nc.readDeadline.IsZero() || time.Now().Before(nc.readDeadline) {
+			return // The deadline was cleared or extended after this timer fired.
+		}
+
 		if !nc.readMu.tryLock() {
 			// If the lock cannot be acquired, then there is an
 			// active read goroutine and so we should cancel the context.
-			nc.readCancel()
+			// The cause lets the active read report a timeout, and the flag
+			// fails later reads until the deadline is reset.
+			nc.readExpired.Store(1)
+			nc.readCancel(errDeadlineExceeded)
 			return
 		}
 		defer nc.readMu.unlock()
@@ -97,28 +118,47 @@ type netConn struct {
 	c       *Conn
 	msgType MessageType
 
-	writeTimer   *time.Timer
-	writeMu      *mu
-	writeExpired atomic.Int64
-	writeCtx     context.Context
-	writeCancel  context.CancelFunc
+	writeTimer      *time.Timer
+	writeDeadlineMu sync.Mutex // Orders SetWriteDeadline with writeTimer.
+	writeDeadline   time.Time
+	writeMu         *mu
+	writeExpired    atomic.Int64
+	writeCtx        context.Context
+	writeCancel     context.CancelCauseFunc
 
-	readTimer   *time.Timer
-	readMu      *mu
-	readExpired atomic.Int64
-	readCtx     context.Context
-	readCancel  context.CancelFunc
-	readEOFed   bool
-	reader      io.Reader
+	readTimer      *time.Timer
+	readDeadlineMu sync.Mutex // Orders SetReadDeadline with readTimer.
+	readDeadline   time.Time
+	readMu         *mu
+	readExpired    atomic.Int64
+	readCtx        context.Context
+	readCancel     context.CancelCauseFunc
+	readEOFed      bool
+	reader         io.Reader
 }
 
 var _ net.Conn = &netConn{}
 
+// errDeadlineExceeded is returned once a deadline set with SetDeadline,
+// SetReadDeadline or SetWriteDeadline expires. It wraps os.ErrDeadlineExceeded
+// as net.Conn requires, and context.DeadlineExceeded for existing callers.
+var errDeadlineExceeded = fmt.Errorf("%w (%w)", os.ErrDeadlineExceeded, context.DeadlineExceeded)
+
+// deadlineErr reports err as a deadline timeout when it is the cancellation of
+// ctx by its deadline timer. Other errors, including cancellation of the parent
+// context, are returned unchanged.
+func deadlineErr(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) && context.Cause(ctx) == errDeadlineExceeded {
+		return fmt.Errorf("%w: %w", errDeadlineExceeded, err)
+	}
+	return err
+}
+
 func (nc *netConn) Close() error {
 	nc.writeTimer.Stop()
-	nc.writeCancel()
+	nc.writeCancel(nil)
 	nc.readTimer.Stop()
-	nc.readCancel()
+	nc.readCancel(nil)
 	return nc.c.Close(StatusNormalClosure, "")
 }
 
@@ -127,12 +167,12 @@ func (nc *netConn) Write(p []byte) (int, error) {
 	defer nc.writeMu.unlock()
 
 	if nc.writeExpired.Load() == 1 {
-		return 0, fmt.Errorf("failed to write: %w", context.DeadlineExceeded)
+		return 0, fmt.Errorf("failed to write: %w", errDeadlineExceeded)
 	}
 
 	err := nc.c.Write(nc.writeCtx, nc.msgType, p)
 	if err != nil {
-		return 0, err
+		return 0, deadlineErr(nc.writeCtx, err)
 	}
 	return len(p), nil
 }
@@ -144,7 +184,7 @@ func (nc *netConn) Read(p []byte) (int, error) {
 	for {
 		n, err := nc.read(p)
 		if err != nil {
-			return n, err
+			return n, deadlineErr(nc.readCtx, err)
 		}
 		if n == 0 {
 			continue
@@ -155,7 +195,7 @@ func (nc *netConn) Read(p []byte) (int, error) {
 
 func (nc *netConn) read(p []byte) (int, error) {
 	if nc.readExpired.Load() == 1 {
-		return 0, fmt.Errorf("failed to read: %w", context.DeadlineExceeded)
+		return 0, fmt.Errorf("failed to read: %w", errDeadlineExceeded)
 	}
 
 	if nc.readEOFed {
@@ -205,28 +245,38 @@ func (nc *netConn) SetDeadline(t time.Time) error {
 }
 
 func (nc *netConn) SetWriteDeadline(t time.Time) error {
+	nc.writeDeadlineMu.Lock()
+	defer nc.writeDeadlineMu.Unlock()
 	nc.writeExpired.Store(0)
 	if t.IsZero() {
+		nc.writeDeadline = time.Time{}
 		nc.writeTimer.Stop()
 	} else {
 		dur := time.Until(t)
 		if dur <= 0 {
 			dur = 1
 		}
+		// Measured on the monotonic clock, like the timer.
+		nc.writeDeadline = time.Now().Add(dur)
 		nc.writeTimer.Reset(dur)
 	}
 	return nil
 }
 
 func (nc *netConn) SetReadDeadline(t time.Time) error {
+	nc.readDeadlineMu.Lock()
+	defer nc.readDeadlineMu.Unlock()
 	nc.readExpired.Store(0)
 	if t.IsZero() {
+		nc.readDeadline = time.Time{}
 		nc.readTimer.Stop()
 	} else {
 		dur := time.Until(t)
 		if dur <= 0 {
 			dur = 1
 		}
+		// Measured on the monotonic clock, like the timer.
+		nc.readDeadline = time.Now().Add(dur)
 		nc.readTimer.Reset(dur)
 	}
 	return nil
