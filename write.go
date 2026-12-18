@@ -267,6 +267,8 @@ func (mw *msgWriter) close() {
 	if mw.c.client {
 		mw.c.writeFrameMu.forceLock()
 		putBufioWriter(mw.c.bw)
+		mw.c.bw = nil
+		mw.c.writeBuf = nil
 	}
 
 	mw.writeMu.forceLock()
@@ -361,13 +363,7 @@ func (c *Conn) writeFrame(ctx context.Context, fin bool, flate bool, opcode opco
 	if opcode == opClose {
 		c.closeStateMu.Lock()
 		c.closeSentErr = fmt.Errorf("sent close frame: %w", net.ErrClosed)
-		closeReceived := c.closeReceivedErr != nil
 		c.closeStateMu.Unlock()
-
-		if closeReceived && !c.casClosing() {
-			c.writeFrameMu.unlock()
-			_ = c.close()
-		}
 	}
 
 	return n, nil
@@ -424,10 +420,4 @@ func extractBufioWriterBuf(bw *bufio.Writer, w io.Writer) []byte {
 	bw.Reset(w)
 
 	return writeBuf
-}
-
-func (c *Conn) writeError(code StatusCode, err error) {
-	// A truncated reason is not reported, because the caller returns err.
-	ce, _ := wireCloseError(code, err.Error())
-	c.writeClose(ce)
 }
