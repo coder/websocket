@@ -171,8 +171,6 @@ func TestCloseFrameBetweenFragments(t *testing.T) {
 }
 
 func TestReadAfterEOF(t *testing.T) {
-	t.Parallel()
-
 	msg := []byte(strings.Repeat("message body ", 32))
 	compressed := compressMessage(t, msg)
 
@@ -203,7 +201,6 @@ func TestReadAfterEOF(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				serverSide, peerSide := net.Pipe()
 				defer serverSide.Close()
@@ -215,30 +212,32 @@ func TestReadAfterEOF(t *testing.T) {
 					c.SetReadLimit(tc.limit)
 				}
 
-				peerErr := xsync.Go(func() error {
-					bw := bufio.NewWriter(peerSide)
-					var hdrBuf [8]byte
-					return writeTestFrame(bw, hdrBuf[:], header{
-						fin:    true,
-						rsv1:   tc.mode != CompressionDisabled,
-						opcode: opText,
-						masked: true,
-					}, tc.payload)
-				})
-
-				_, r, err := c.Reader(context.Background())
-				assert.Success(t, err)
-
-				got, err := io.ReadAll(r)
-				assert.Success(t, err)
-				assert.Equal(t, "message", tc.want, got)
-				assert.Success(t, <-peerErr)
-
-				buf := make([]byte, 32)
+				bw := bufio.NewWriter(peerSide)
+				var hdrBuf [8]byte
 				for range 2 {
-					n, err := r.Read(buf)
-					assert.Equal(t, "bytes read after EOF", 0, n)
-					assert.Equal(t, "error after EOF", io.EOF, err)
+					peerErr := xsync.Go(func() error {
+						return writeTestFrame(bw, hdrBuf[:], header{
+							fin:    true,
+							rsv1:   tc.mode != CompressionDisabled,
+							opcode: opText,
+							masked: true,
+						}, tc.payload)
+					})
+
+					_, r, err := c.Reader(context.Background())
+					assert.Success(t, err)
+
+					got, err := io.ReadAll(r)
+					assert.Success(t, err)
+					assert.Equal(t, "message", tc.want, got)
+					assert.Success(t, <-peerErr)
+
+					buf := make([]byte, 32)
+					for range 2 {
+						n, err := r.Read(buf)
+						assert.Equal(t, "bytes read after EOF", 0, n)
+						assert.Equal(t, "error after EOF", io.EOF, err)
+					}
 				}
 			})
 		})
@@ -445,4 +444,168 @@ func TestCloseDuringFragmentedCompressedRead(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestCloseDuringReadError(t *testing.T) {
+	t.Parallel()
+
+	closePayload := func(code StatusCode) []byte {
+		p := make([]byte, 2)
+		binary.BigEndian.PutUint16(p, uint16(code))
+		return p
+	}
+
+	assertPeerEOF := func(t *testing.T, br *bufio.Reader) {
+		t.Helper()
+		_, err := br.ReadByte()
+		assert.ErrorIs(t, io.EOF, err)
+	}
+
+	t.Run("protocolError/closeSentFirst", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			serverSide, peerSide := net.Pipe()
+			defer serverSide.Close()
+			defer peerSide.Close()
+
+			c := newPipeConn(serverSide, false, CompressionDisabled)
+			defer c.CloseNow()
+
+			readErr := xsync.Go(func() error {
+				_, _, err := c.Read(context.Background())
+				return err
+			})
+			synctest.Wait()
+
+			closeErr := xsync.Go(func() error {
+				return c.Close(StatusNormalClosure, "bye")
+			})
+
+			br := bufio.NewReader(peerSide)
+			bw := bufio.NewWriter(peerSide)
+			var hdrBuf [8]byte
+
+			assert.Success(t, readTestCloseFrame(br, hdrBuf[:], StatusNormalClosure))
+			// Wait for Close to send its close frame and block on readMu.
+			synctest.Wait()
+
+			// Opcode 3 is a reserved non-control opcode (RFC 6455 section 5.2).
+			assert.Success(t, writeTestFrame(bw, hdrBuf[:], header{
+				fin:    true,
+				opcode: opcode(3),
+				masked: true,
+			}, nil))
+			assert.Contains(t, <-readErr, "received unknown opcode")
+			// Wait for Close to block on the peer's close frame.
+			synctest.Wait()
+
+			assert.Success(t, writeTestFrame(bw, hdrBuf[:], header{
+				fin:    true,
+				opcode: opClose,
+				masked: true,
+			}, closePayload(StatusNormalClosure)))
+			assert.Success(t, <-closeErr)
+			assertPeerEOF(t, br)
+		})
+	})
+
+	t.Run("protocolError/errorCloseBlocked", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			serverSide, peerSide := net.Pipe()
+			defer serverSide.Close()
+			defer peerSide.Close()
+
+			c := newPipeConn(serverSide, false, CompressionDisabled)
+			defer c.CloseNow()
+
+			readErr := xsync.Go(func() error {
+				_, _, err := c.Read(context.Background())
+				return err
+			})
+			synctest.Wait()
+
+			br := bufio.NewReader(peerSide)
+			bw := bufio.NewWriter(peerSide)
+			var hdrBuf [8]byte
+
+			// Opcode 3 is a reserved non-control opcode (RFC 6455 section 5.2).
+			assert.Success(t, writeTestFrame(bw, hdrBuf[:], header{
+				fin:    true,
+				opcode: opcode(3),
+				masked: true,
+			}, nil))
+			// Wait for the read's deferred close frame write to block on the pipe.
+			synctest.Wait()
+
+			closeErr := xsync.Go(func() error {
+				return c.Close(StatusNormalClosure, "bye")
+			})
+			// Wait for Close to block on writeFrameMu behind the read's close write.
+			synctest.Wait()
+
+			assert.Success(t, readTestCloseFrame(br, hdrBuf[:], StatusProtocolError))
+			assert.Contains(t, <-readErr, "received unknown opcode")
+			// Wait for Close to block on the peer's close frame.
+			synctest.Wait()
+
+			assert.Success(t, writeTestFrame(bw, hdrBuf[:], header{
+				fin:    true,
+				opcode: opClose,
+				masked: true,
+			}, closePayload(StatusProtocolError)))
+			assert.Equal(t, "close status", StatusProtocolError, CloseStatus(<-closeErr))
+			assertPeerEOF(t, br)
+		})
+	})
+
+	t.Run("readLimit/errorCloseBlocked", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			serverSide, peerSide := net.Pipe()
+			defer serverSide.Close()
+			defer peerSide.Close()
+
+			c := newPipeConn(serverSide, false, CompressionDisabled)
+			defer c.CloseNow()
+			c.SetReadLimit(16)
+
+			readErr := xsync.Go(func() error {
+				_, _, err := c.Read(context.Background())
+				return err
+			})
+			synctest.Wait()
+
+			br := bufio.NewReader(peerSide)
+			bw := bufio.NewWriter(peerSide)
+			var hdrBuf [8]byte
+
+			assert.Success(t, writeTestFrame(bw, hdrBuf[:], header{
+				fin:    true,
+				opcode: opText,
+				masked: true,
+			}, bytes.Repeat([]byte("x"), 64)))
+			// Wait for the read's deferred close frame write to block on the pipe.
+			synctest.Wait()
+
+			closeErr := xsync.Go(func() error {
+				return c.Close(StatusNormalClosure, "bye")
+			})
+			// Wait for Close to block on writeFrameMu behind the read's close write.
+			synctest.Wait()
+
+			assert.Success(t, readTestCloseFrame(br, hdrBuf[:], StatusMessageTooBig))
+			assert.ErrorIs(t, ErrMessageTooBig, <-readErr)
+			// Wait for Close to discard unread payload and wait for peer close.
+			synctest.Wait()
+
+			assert.Success(t, writeTestFrame(bw, hdrBuf[:], header{
+				fin:    true,
+				opcode: opClose,
+				masked: true,
+			}, closePayload(StatusMessageTooBig)))
+			assert.Equal(t, "close status", StatusMessageTooBig, CloseStatus(<-closeErr))
+			assertPeerEOF(t, br)
+		})
+	})
 }
