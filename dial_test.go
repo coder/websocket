@@ -446,6 +446,34 @@ func TestDialRedirect(t *testing.T) {
 	assert.Contains(t, err, "failed to WebSocket dial: WebSocket protocol violation: Upgrade header \"meow\" does not contain websocket")
 }
 
+func TestDialRedirectDowngrade(t *testing.T) {
+	t.Parallel()
+
+	for _, scheme := range []string{"http", "ws"} {
+		t.Run(scheme, func(t *testing.T) {
+			plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("unexpected request to plaintext server")
+			}))
+			defer plain.Close()
+
+			target := strings.Replace(plain.URL, "http", scheme, 1)
+			tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") == "" {
+					t.Error("missing Authorization header on initial request")
+				}
+				http.Redirect(w, r, target, http.StatusFound)
+			}))
+			defer tls.Close()
+
+			_, _, err := websocket.Dial(t.Context(), strings.Replace(tls.URL, "https", "wss", 1), &websocket.DialOptions{
+				HTTPClient: tls.Client(),
+				HTTPHeader: http.Header{"Authorization": {"Bearer test"}},
+			})
+			assert.Contains(t, err, "refusing redirect from https to http")
+		})
+	}
+}
+
 type forwardProxy struct {
 	hc *http.Client
 }

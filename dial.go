@@ -25,6 +25,8 @@ type DialOptions struct {
 	// HTTPClient is used for the connection.
 	// Its Transport must return writable bodies for WebSocket handshakes.
 	// http.Transport does beginning with Go 1.12.
+	// By default, Dial refuses redirects from HTTPS to HTTP. A custom
+	// CheckRedirect replaces this policy after ws and wss are rewritten.
 	HTTPClient *http.Client
 
 	// HTTPHeader specifies the HTTP headers included in the handshake request.
@@ -97,6 +99,9 @@ func (opts *DialOptions) cloneWithDefaults(ctx context.Context) (context.Context
 		}
 		if oldCheckRedirect != nil {
 			return oldCheckRedirect(req, via)
+		}
+		if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme == "http" {
+			return errors.New("refusing redirect from https to http")
 		}
 		return nil
 	}
