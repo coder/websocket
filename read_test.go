@@ -611,6 +611,55 @@ func TestCloseDuringReadError(t *testing.T) {
 	})
 }
 
+func TestReadLimitAtEOF(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		mode    CompressionMode
+		payload []byte
+	}{
+		{"plain", CompressionDisabled, []byte("AB")},
+		// Final stored blocks let flate return the last bytes together with EOF.
+		{"oneStream", CompressionNoContextTakeover, []byte{1, 2, 0, 0xfd, 0xff, 'A', 'B'}},
+		{"twoStreams", CompressionNoContextTakeover, []byte{1, 1, 0, 0xfe, 0xff, 'A', 1, 1, 0, 0xfe, 0xff, 'B'}},
+	} {
+		for _, limit := range []int64{1, 2} {
+			t.Run(fmt.Sprintf("%s/limit=%d", tc.name, limit), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					local, peer := net.Pipe()
+					defer peer.Close()
+					c := newPipeConn(local, false, tc.mode)
+					defer c.CloseNow()
+					c.SetReadLimit(limit)
+
+					peerErr := xsync.Go(func() error {
+						var buf [8]byte
+						h := header{fin: true, masked: true, opcode: opText, rsv1: tc.mode != CompressionDisabled}
+						if err := writeTestFrame(bufio.NewWriter(peer), buf[:], h, tc.payload); err != nil {
+							return err
+						}
+						if limit == 1 {
+							return readTestCloseFrame(bufio.NewReader(peer), buf[:], StatusMessageTooBig)
+						}
+						return nil
+					})
+
+					_, b, err := c.Read(context.Background())
+					if limit == 1 {
+						assert.ErrorIs(t, ErrMessageTooBig, err)
+						assert.Equal(t, "message prefix", "A", string(b))
+					} else {
+						assert.Success(t, err)
+						assert.Equal(t, "message", "AB", string(b))
+					}
+					assert.Success(t, <-peerErr)
+				})
+			})
+		}
+	}
+}
+
 func TestReadMessageCompletion(t *testing.T) {
 	t.Parallel()
 
@@ -642,8 +691,12 @@ func TestReadMessageCompletion(t *testing.T) {
 					frame := func(op byte, length int, data []byte) []byte {
 						b := []byte{op, byte(length)}
 						if !client {
+							const key = 0x12345678
 							b[1] |= 0x80
-							b = append(b, 0, 0, 0, 0)
+							b = binary.LittleEndian.AppendUint32(b, key)
+							b = append(b, data...)
+							mask(b[6:], key)
+							return b
 						}
 						return append(b, data...)
 					}
@@ -710,6 +763,9 @@ func TestReadMessageCompletion(t *testing.T) {
 							if !tc.complete {
 								if !errors.Is(err, io.ErrUnexpectedEOF) {
 									t.Fatalf("read truncated message %q: got %v, want unexpected EOF", b, err)
+								}
+								if !encoding.flate && tc.name == "partialPayload" {
+									assert.Equal(t, "partial message", "Hell", string(b))
 								}
 							} else {
 								if err != nil || typ != MessageText || string(b) != "Hello" {

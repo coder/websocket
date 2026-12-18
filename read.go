@@ -544,20 +544,14 @@ func (mr *msgReader) read(p []byte) (int, error) {
 		}
 
 		n, err := mr.c.readFramePayload(mr.ctx, p)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return n, io.ErrUnexpectedEOF
-			}
-			return n, err
-		}
-
 		mr.payloadLength -= int64(n)
-
 		if !mr.c.client {
-			mr.maskKey = mask(p, mr.maskKey)
+			mr.maskKey = mask(p[:n], mr.maskKey)
 		}
-
-		return n, nil
+		if errors.Is(err, io.EOF) {
+			return n, io.ErrUnexpectedEOF
+		}
+		return n, err
 	}
 }
 
@@ -588,9 +582,7 @@ func (lr *limitReader) Read(p []byte) (int, error) {
 	}
 
 	if lr.n == 0 {
-		reason := fmt.Errorf("read limited at %d bytes", lr.limit.Load())
-		lr.c.queueWriteError(StatusMessageTooBig, reason)
-		return 0, fmt.Errorf("%w: %v", ErrMessageTooBig, reason)
+		return 0, lr.limitError()
 	}
 
 	if int64(len(p)) > lr.n {
@@ -598,8 +590,15 @@ func (lr *limitReader) Read(p []byte) (int, error) {
 	}
 	n, err := lr.r.Read(p)
 	lr.n -= int64(n)
-	if lr.n < 0 {
-		lr.n = 0
+	if lr.n == 0 {
+		// The extra byte can arrive with EOF, so there may be no next read.
+		return n - 1, lr.limitError()
 	}
 	return n, err
+}
+
+func (lr *limitReader) limitError() error {
+	reason := fmt.Errorf("read limited at %d bytes", lr.limit.Load())
+	lr.c.queueWriteError(StatusMessageTooBig, reason)
+	return fmt.Errorf("%w: %v", ErrMessageTooBig, reason)
 }
