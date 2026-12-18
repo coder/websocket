@@ -303,23 +303,72 @@ func selectDeflate(extensions iter.Seq[websocketExtension], mode CompressionMode
 	return nil, false
 }
 
+const (
+	deflateParamClientNoContextTakeover uint8 = 1 << iota
+	deflateParamServerNoContextTakeover
+	deflateParamClientMaxWindowBits
+	deflateParamServerMaxWindowBits
+)
+
+func unquoteDeflateParamValue(v string) string {
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+// validDeflateWindowBits reports whether v conforms to RFC 7692 §7.1.2:
+// a decimal integer without leading zeroes between 8 and 15 inclusive,
+// optionally quoted per RFC 7692 §7 / RFC 6455 §9.1.
+func validDeflateWindowBits(v string) bool {
+	switch unquoteDeflateParamValue(v) {
+	case "8", "9", "10", "11", "12", "13", "14", "15":
+		return true
+	default:
+		return false
+	}
+}
+
 func acceptDeflate(ext websocketExtension, mode CompressionMode) (compressionOptions, bool) {
 	copts := *mode.opts()
+	var seen uint8
 	for p := range ext.params() {
 		switch p {
 		case "client_no_context_takeover":
+			if seen&deflateParamClientNoContextTakeover != 0 {
+				return compressionOptions{}, false
+			}
+			seen |= deflateParamClientNoContextTakeover
 			copts.clientNoContextTakeover = true
 			continue
 		case "server_no_context_takeover":
+			if seen&deflateParamServerNoContextTakeover != 0 {
+				return compressionOptions{}, false
+			}
+			seen |= deflateParamServerNoContextTakeover
 			copts.serverNoContextTakeover = true
 			continue
-		case "client_max_window_bits",
-			"server_max_window_bits=15":
+		case "client_max_window_bits":
+			if seen&deflateParamClientMaxWindowBits != 0 {
+				return compressionOptions{}, false
+			}
+			seen |= deflateParamClientMaxWindowBits
 			continue
 		}
 
-		if strings.HasPrefix(p, "client_max_window_bits=") {
+		if v, ok := strings.CutPrefix(p, "client_max_window_bits="); ok {
+			if seen&deflateParamClientMaxWindowBits != 0 || !validDeflateWindowBits(v) {
+				return compressionOptions{}, false
+			}
+			seen |= deflateParamClientMaxWindowBits
 			// We can't adjust the deflate window, but decoding with a larger window is acceptable.
+			continue
+		}
+		if v, ok := strings.CutPrefix(p, "server_max_window_bits="); ok {
+			if seen&deflateParamServerMaxWindowBits != 0 || unquoteDeflateParamValue(v) != "15" {
+				return compressionOptions{}, false
+			}
+			seen |= deflateParamServerMaxWindowBits
 			continue
 		}
 		return compressionOptions{}, false
