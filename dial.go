@@ -364,6 +364,7 @@ func getBufioReader(r io.Reader) *bufio.Reader {
 }
 
 func putBufioReader(br *bufio.Reader) {
+	br.Reset(nil)
 	bufioReaderPool.Put(br)
 }
 
@@ -379,5 +380,6 @@ func getBufioWriter(w io.Writer) *bufio.Writer {
 }
 
 func putBufioWriter(bw *bufio.Writer) {
+	bw.Reset(nil)
 	bufioWriterPool.Put(bw)
 }
