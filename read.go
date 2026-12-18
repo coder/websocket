@@ -134,7 +134,6 @@ func (mr *msgReader) resetFlate() {
 		mr.flateReader = getFlateReader(mr.flateBufio, nil)
 	}
 	mr.limitReader.r = mr.flateReader
-	mr.flateTail.Reset(deflateMessageTail)
 }
 
 func (mr *msgReader) putFlateReader() {
@@ -458,6 +457,7 @@ func (mr *msgReader) reset(ctx context.Context, h header) {
 	mr.limitReader.reset(mr.readFunc)
 
 	if mr.flate {
+		mr.flateTail.Reset(deflateMessageTail)
 		mr.resetFlate()
 	}
 
@@ -481,12 +481,27 @@ func (mr *msgReader) Read(p []byte) (n int, err error) {
 		return 0, io.EOF
 	}
 
-	n, err = mr.limitReader.Read(p)
-	if mr.flate && mr.flateContextTakeover() {
-		p = p[:n]
-		mr.dict.write(p)
+	for {
+		n, err = mr.limitReader.Read(p)
+		if !mr.flate {
+			break
+		}
+		if mr.flateContextTakeover() {
+			mr.dict.write(p[:n])
+		}
+		if !errors.Is(err, io.EOF) || (mr.fin && mr.payloadLength == 0 && mr.flateBufio.Buffered() == 0) {
+			break
+		}
+
+		// RFC 7692 section 7.2.1 allows more blocks after BFINAL. Keep
+		// any read-ahead and the remaining read limit across streams.
+		mr.putFlateReader()
+		mr.resetFlate()
+		if n > 0 {
+			return n, nil
+		}
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) && mr.fin && mr.flate {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) && mr.fin && mr.flate && mr.payloadLength == 0 {
 		mr.putFlateReader()
 		mr.eof = true
 		return n, io.EOF
@@ -509,6 +524,9 @@ func (mr *msgReader) read(p []byte) (int, error) {
 
 			h, err := mr.c.readLoop(mr.ctx)
 			if err != nil {
+				if errors.Is(err, io.EOF) {
+					return 0, io.ErrUnexpectedEOF
+				}
 				return 0, err
 			}
 			if h.opcode != opContinuation {
@@ -526,17 +544,14 @@ func (mr *msgReader) read(p []byte) (int, error) {
 		}
 
 		n, err := mr.c.readFramePayload(mr.ctx, p)
-		if err != nil {
-			return n, err
-		}
-
 		mr.payloadLength -= int64(n)
-
 		if !mr.c.client {
-			mr.maskKey = mask(p, mr.maskKey)
+			mr.maskKey = mask(p[:n], mr.maskKey)
 		}
-
-		return n, nil
+		if errors.Is(err, io.EOF) {
+			return n, io.ErrUnexpectedEOF
+		}
+		return n, err
 	}
 }
 
@@ -567,9 +582,7 @@ func (lr *limitReader) Read(p []byte) (int, error) {
 	}
 
 	if lr.n == 0 {
-		reason := fmt.Errorf("read limited at %d bytes", lr.limit.Load())
-		lr.c.queueWriteError(StatusMessageTooBig, reason)
-		return 0, fmt.Errorf("%w: %v", ErrMessageTooBig, reason)
+		return 0, lr.limitError()
 	}
 
 	if int64(len(p)) > lr.n {
@@ -577,8 +590,15 @@ func (lr *limitReader) Read(p []byte) (int, error) {
 	}
 	n, err := lr.r.Read(p)
 	lr.n -= int64(n)
-	if lr.n < 0 {
-		lr.n = 0
+	if lr.n == 0 {
+		// The extra byte can arrive with EOF, so there may be no next read.
+		return n - 1, lr.limitError()
 	}
 	return n, err
+}
+
+func (lr *limitReader) limitError() error {
+	reason := fmt.Errorf("read limited at %d bytes", lr.limit.Load())
+	lr.c.queueWriteError(StatusMessageTooBig, reason)
+	return fmt.Errorf("%w: %v", ErrMessageTooBig, reason)
 }
