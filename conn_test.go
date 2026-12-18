@@ -20,10 +20,11 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/internal/errd"
 	"github.com/coder/websocket/internal/test/assert"
-	"github.com/coder/websocket/internal/test/wstest"
+	internalwstest "github.com/coder/websocket/internal/test/wstest"
 	"github.com/coder/websocket/internal/test/xrand"
 	"github.com/coder/websocket/internal/xsync"
 	"github.com/coder/websocket/wsjson"
+	"github.com/coder/websocket/wstest"
 )
 
 func TestConn(t *testing.T) {
@@ -51,7 +52,7 @@ func TestConn(t *testing.T) {
 				c1.SetReadLimit(131072)
 
 				for range 5 {
-					err := wstest.Echo(tt.ctx, c1, 131072)
+					err := internalwstest.Echo(tt.ctx, c1, 131072)
 					assert.Success(t, err)
 				}
 
@@ -503,7 +504,7 @@ func TestConn(t *testing.T) {
 		c1.SetReadLimit(131072)
 
 		for range 5 {
-			err := wstest.Echo(tt.ctx, c1, 131072)
+			err := internalwstest.Echo(tt.ctx, c1, 131072)
 			assert.Success(t, err)
 		}
 
@@ -612,7 +613,9 @@ func newConnTest(t testing.TB, dialOpts *websocket.DialOptions, acceptOpts *webs
 	tt = &connTest{t: t, ctx: ctx}
 	t.Cleanup(cancel)
 
-	c1, c2 = wstest.Pipe(dialOpts, acceptOpts)
+	var err error
+	c1, c2, err = wstest.Pipe(ctx, dialOpts, acceptOpts)
+	assert.Success(t, err)
 	if xrand.Bool() {
 		c1, c2 = c2, c1
 	}
@@ -628,7 +631,7 @@ func (tt *connTest) goEchoLoop(c *websocket.Conn) {
 	ctx, cancel := context.WithCancel(tt.ctx)
 
 	echoLoopErr := xsync.Go(func() error {
-		err := wstest.EchoLoop(ctx, c)
+		err := internalwstest.EchoLoop(ctx, c)
 		return assertCloseStatus(websocket.StatusNormalClosure, err)
 	})
 	tt.t.Cleanup(func() {
@@ -780,7 +783,7 @@ func echoServer(w http.ResponseWriter, r *http.Request, opts *websocket.AcceptOp
 	}
 	defer c.Close(websocket.StatusInternalError, "")
 
-	err = wstest.EchoLoop(r.Context(), c)
+	err = internalwstest.EchoLoop(r.Context(), c)
 	return assertCloseStatus(websocket.StatusNormalClosure, err)
 }
 
@@ -815,7 +818,8 @@ func TestConcurrentClosePing(t *testing.T) {
 	t.Parallel()
 	for range 64 {
 		func() {
-			c1, c2 := wstest.Pipe(nil, nil)
+			c1, c2, err := wstest.Pipe(t.Context(), nil, nil)
+			assert.Success(t, err)
 			defer c1.CloseNow()
 			defer c2.CloseNow()
 			c1.CloseRead(context.Background())
