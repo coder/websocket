@@ -474,6 +474,41 @@ func TestDialRedirectDowngrade(t *testing.T) {
 	}
 }
 
+func TestDialRedirectPolicy(t *testing.T) {
+	t.Parallel()
+
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer plain.Close()
+	target := strings.Replace(plain.URL, "http", "ws", 1)
+	tls := httptest.NewTLSServer(http.RedirectHandler(target, http.StatusFound))
+	defer tls.Close()
+
+	t.Run("afterUpgrade", func(t *testing.T) {
+		start := httptest.NewServer(http.RedirectHandler(tls.URL, http.StatusFound))
+		defer start.Close()
+
+		_, _, err := websocket.Dial(t.Context(), start.URL, &websocket.DialOptions{HTTPClient: tls.Client()})
+		assert.Contains(t, err, "refusing redirect from https to http")
+	})
+
+	t.Run("customCheckRedirect", func(t *testing.T) {
+		client := *tls.Client()
+		called := false
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			called = true
+			assert.Equal(t, "redirect URL", plain.URL, req.URL.String())
+			return nil
+		}
+
+		_, resp, err := websocket.Dial(t.Context(), tls.URL, &websocket.DialOptions{HTTPClient: &client})
+		assert.Equal(t, "CheckRedirect called", true, called)
+		assert.ErrorIs(t, websocket.ErrBadStatus, err)
+		assert.Equal(t, "status code", http.StatusNoContent, resp.StatusCode)
+	})
+}
+
 type forwardProxy struct {
 	hc *http.Client
 }
