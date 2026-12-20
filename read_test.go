@@ -609,3 +609,42 @@ func TestCloseDuringReadError(t *testing.T) {
 		})
 	})
 }
+
+// TestServerFailsConnectionOnUnmaskedFrame checks that a server fails the
+// connection with StatusProtocolError when a client sends an unmasked frame,
+// as RFC 6455 section 5.1 requires, instead of only returning an error to
+// the reader and leaving the peer without a close frame.
+func TestServerFailsConnectionOnUnmaskedFrame(t *testing.T) {
+	t.Parallel()
+
+	for _, opcode := range []opcode{opText, opPing, opContinuation} {
+		t.Run(opcode.String(), func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				serverSide, peerSide := net.Pipe()
+				defer serverSide.Close()
+				defer peerSide.Close()
+
+				c := newPipeConn(serverSide, false, CompressionDisabled)
+				defer c.CloseNow()
+
+				readErr := xsync.Go(func() error {
+					_, _, err := c.Read(context.Background())
+					return err
+				})
+
+				br := bufio.NewReader(peerSide)
+				bw := bufio.NewWriter(peerSide)
+				var hdrBuf [8]byte
+
+				assert.Success(t, writeTestFrame(bw, hdrBuf[:], header{
+					fin:    true,
+					opcode: opcode,
+				}, nil))
+				assert.Success(t, readTestCloseFrame(br, hdrBuf[:], StatusProtocolError))
+				assert.Contains(t, <-readErr, "received unmasked frame from client")
+			})
+		})
+	}
+}
