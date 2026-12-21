@@ -21,7 +21,7 @@ govulncheck() {
 }
 go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
 govulncheck ./...
-GOOS=js GOARCH=wasm govulncheck ./...
+(export GOOS=js GOARCH=wasm; govulncheck ./...)
 
 (
   cd ./internal/examples
