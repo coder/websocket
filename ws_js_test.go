@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"syscall/js"
 	"testing"
 	"time"
 
@@ -85,5 +86,34 @@ func TestWasmDialTimeout(t *testing.T) {
 	assert.Error(t, err)
 	if time.Since(beforeDial) >= time.Second {
 		t.Fatal("wasm context dial timeout is not working", time.Since(beforeDial))
+	}
+}
+
+func TestWasmDialCanceled(t *testing.T) {
+	// Not parallel, it replaces the global WebSocket constructor.
+	ctor := js.Global().Get("WebSocket")
+	var ws js.Value
+	capture := js.FuncOf(func(this js.Value, args []js.Value) any {
+		ctorArgs := make([]any, len(args))
+		for i, arg := range args {
+			ctorArgs[i] = arg
+		}
+		ws = ctor.New(ctorArgs...)
+		return ws
+	})
+	defer capture.Release()
+	js.Global().Set("WebSocket", capture)
+	defer js.Global().Set("WebSocket", ctor)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _, err := websocket.Dial(ctx, "ws://example.com:9893", nil)
+	assert.ErrorIs(t, context.Canceled, err)
+
+	// A socket left connecting (0) can still open (1) after Dial returns.
+	const closing = 2
+	if state := ws.Get("readyState").Int(); state < closing {
+		t.Fatalf("expected the WebSocket to be closing or closed, got readyState %d", state)
 	}
 }
