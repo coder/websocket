@@ -497,6 +497,26 @@ func TestDialRedirectPolicy(t *testing.T) {
 		assert.Contains(t, err, "refusing redirect from https to http")
 	})
 
+	t.Run("httpsToHTTPS", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				http.Redirect(w, r, "/next", http.StatusFound)
+				return
+			}
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			c.CloseNow()
+		}))
+		defer server.Close()
+
+		c, _, err := websocket.Dial(t.Context(), server.URL, &websocket.DialOptions{HTTPClient: server.Client()})
+		assert.Success(t, err)
+		c.CloseNow()
+	})
+
 	t.Run("customCheckRedirect", func(t *testing.T) {
 		client := *tls.Client()
 		called := false
