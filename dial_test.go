@@ -28,6 +28,10 @@ func TestBadDials(t *testing.T) {
 	t.Run("badReq", func(t *testing.T) {
 		t.Parallel()
 
+		// A local plaintext server fails the TLS handshake without relying on DNS.
+		plain := httptest.NewServer(http.NotFoundHandler())
+		t.Cleanup(plain.Close)
+
 		testCases := []struct {
 			name   string
 			url    string
@@ -45,7 +49,7 @@ func TestBadDials(t *testing.T) {
 			},
 			{
 				name: "badTLS",
-				url:  "wss://totallyfake.nhooyr.io",
+				url:  strings.Replace(plain.URL, "http", "wss", 1),
 			},
 			{
 				name: "badReader",
