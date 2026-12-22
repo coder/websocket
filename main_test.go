@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func goroutineStacks() []byte {
@@ -20,9 +21,17 @@ func goroutineStacks() []byte {
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if runtime.GOOS != "js" && runtime.NumGoroutine() != 1 ||
-		runtime.GOOS == "js" && runtime.NumGoroutine() != 2 {
-		fmt.Fprintf(os.Stderr, "goroutine leak detected, expected 1 but got %d goroutines\n", runtime.NumGoroutine())
+	want := 1
+	if runtime.GOOS == "js" {
+		want = 2
+	}
+	// Transport goroutines may still be exiting after their connections close.
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() != want && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n != want {
+		fmt.Fprintf(os.Stderr, "goroutine leak detected, expected %d but got %d goroutines\n", want, n)
 		fmt.Fprintf(os.Stderr, "%s\n", goroutineStacks())
 		os.Exit(1)
 	}
