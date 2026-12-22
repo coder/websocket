@@ -328,7 +328,11 @@ func dial(ctx context.Context, url string, opts *DialOptions) (*Conn, *http.Resp
 
 	select {
 	case <-ctx.Done():
-		c.Close(StatusPolicyViolation, "dial timed out")
+		// Close the socket so it cannot open after Dial returns. Browsers
+		// accept only 1000 and 3000-4999, and throw on any other code.
+		// c.Close would deadlock: it holds closingMu until the close event,
+		// and the error event fired first calls c.Close from its callback.
+		ws.Close(int(StatusNormalClosure), "dial timed out")
 		return nil, nil, ctx.Err()
 	case <-opench:
 		return c, &http.Response{
