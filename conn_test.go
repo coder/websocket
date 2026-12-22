@@ -410,6 +410,106 @@ func TestConn(t *testing.T) {
 		assert.Equal(t, "read msg", s, string(b))
 	})
 
+	t.Run("netConn/readDeadline", func(t *testing.T) {
+		tt, c1, c2 := newConnTest(t, nil, nil)
+
+		n1 := websocket.NetConn(tt.ctx, c1, websocket.MessageBinary)
+		_ = websocket.NetConn(tt.ctx, c2, websocket.MessageBinary)
+
+		errs := xsync.Go(func() error {
+			_, err := n1.Read(make([]byte, 1))
+			return err
+		})
+		// Let Read block waiting for a message, so the deadline fires mid-read.
+		time.Sleep(50 * time.Millisecond)
+		n1.SetReadDeadline(time.Now())
+
+		var err error
+		select {
+		case err = <-errs:
+		case <-tt.ctx.Done():
+			t.Fatal(tt.ctx.Err())
+		}
+		assert.ErrorIs(t, os.ErrDeadlineExceeded, err)
+		assert.ErrorIs(t, context.DeadlineExceeded, err)
+
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected a net.Error with Timeout() true: %#v", err)
+		}
+
+		// Reads after the deadline report the same error.
+		_, err = n1.Read(make([]byte, 1))
+		assert.ErrorIs(t, os.ErrDeadlineExceeded, err)
+	})
+
+	t.Run("netConn/parentCancel", func(t *testing.T) {
+		tt, c1, c2 := newConnTest(t, nil, nil)
+
+		ctx, cancel := context.WithCancel(tt.ctx)
+		n1 := websocket.NetConn(ctx, c1, websocket.MessageBinary)
+		_ = websocket.NetConn(tt.ctx, c2, websocket.MessageBinary)
+
+		errs := xsync.Go(func() error {
+			_, err := n1.Read(make([]byte, 1))
+			return err
+		})
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+
+		var err error
+		select {
+		case err = <-errs:
+		case <-tt.ctx.Done():
+			t.Fatal(tt.ctx.Err())
+		}
+		assert.ErrorIs(t, context.Canceled, err)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("parent cancellation reported as a deadline: %v", err)
+		}
+	})
+
+	t.Run("netConn/clearedDeadline", func(t *testing.T) {
+		tt, c1, c2 := newConnTest(t, nil, nil)
+
+		n1 := websocket.NetConn(tt.ctx, c1, websocket.MessageBinary)
+		n2 := websocket.NetConn(tt.ctx, c2, websocket.MessageBinary)
+
+		// A deadline that expires and is then cleared must not fail later
+		// reads, even if its timer fires around the time it is cleared.
+		for range 100 {
+			n1.SetReadDeadline(time.Now())
+			n1.SetReadDeadline(time.Time{})
+
+			errs := xsync.Go(func() error {
+				_, err := n2.Write([]byte("x"))
+				return err
+			})
+			b := make([]byte, 1)
+			_, err := n1.Read(b)
+			assert.Success(t, err)
+			assert.Success(t, <-errs)
+		}
+	})
+
+	t.Run("netConn/expiredDeadline", func(t *testing.T) {
+		tt, c1, c2 := newConnTest(t, nil, nil)
+
+		n1 := websocket.NetConn(tt.ctx, c1, websocket.MessageBinary)
+		_ = websocket.NetConn(tt.ctx, c2, websocket.MessageBinary)
+
+		n1.SetDeadline(time.Now().Add(-time.Minute))
+		time.Sleep(10 * time.Millisecond) // Let the deadline timers fire.
+
+		_, err := n1.Read(make([]byte, 1))
+		assert.ErrorIs(t, os.ErrDeadlineExceeded, err)
+		assert.ErrorIs(t, context.DeadlineExceeded, err)
+
+		_, err = n1.Write([]byte("x"))
+		assert.ErrorIs(t, os.ErrDeadlineExceeded, err)
+		assert.ErrorIs(t, context.DeadlineExceeded, err)
+	})
+
 	t.Run("netConn/pastDeadline", func(t *testing.T) {
 		tt, c1, c2 := newConnTest(t, nil, nil)
 
