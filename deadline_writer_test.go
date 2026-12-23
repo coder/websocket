@@ -77,6 +77,21 @@ func TestDeadlineWriter(t *testing.T) {
 			_, _, err = peer.Read(t.Context())
 			assert.Success(t, err)
 			assert.Success(t, <-done)
+
+			// The connection is still open, so resetting the deadline makes
+			// the writer usable again.
+			_, err = w.Write(nil)
+			assert.ErrorIs(t, context.DeadlineExceeded, err)
+			assert.Success(t, w.SetWriteDeadline(time.Time{}))
+			done = xsync.Go(func() error {
+				_, err := w.Write([]byte("after"))
+				return err
+			})
+			typ, p, err := peer.Read(t.Context())
+			assert.Success(t, err)
+			assert.Equal(t, "type", websocket.MessageText, typ)
+			assert.Equal(t, "message", "after", string(p))
+			assert.Success(t, <-done)
 		})
 	})
 
