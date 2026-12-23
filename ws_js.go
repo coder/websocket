@@ -57,6 +57,11 @@ type Conn struct {
 	closeErr      error
 	closeWasClean bool
 
+	// closingNow serializes concurrent and re-entrant CloseNow calls without
+	// taking closingMu, which Close holds while waiting for the close handshake.
+	closingNow atomic.Bool
+
+	releaseOnce      sync.Once
 	releaseOnClose   func()
 	releaseOnError   func()
 	releaseOnMessage func()
@@ -94,10 +99,7 @@ func (c *Conn) init() {
 		// its possible the browser triggered it without us
 		// explicitly sending it.
 		c.close(err, e.WasClean)
-
-		c.releaseOnClose()
-		c.releaseOnError()
-		c.releaseOnMessage()
+		c.releaseEventHandlers()
 	})
 
 	c.releaseOnError = c.ws.OnError(func(v js.Value) {
@@ -121,6 +123,14 @@ func (c *Conn) init() {
 	runtime.SetFinalizer(c, func(c *Conn) {
 		c.setCloseErr(errors.New("connection garbage collected"))
 		c.closeWithInternal()
+	})
+}
+
+func (c *Conn) releaseEventHandlers() {
+	c.releaseOnce.Do(func() {
+		c.releaseOnClose()
+		c.releaseOnError()
+		c.releaseOnMessage()
 	})
 }
 
@@ -242,13 +252,34 @@ func (c *Conn) Close(code StatusCode, reason string) error {
 	return truncErr
 }
 
-// CloseNow closes the WebSocket connection without attempting a close handshake.
-// Use when you do not want the overhead of the close handshake.
+// CloseNow closes the WebSocket connection without waiting for a close
+// handshake. Use when you do not want the overhead of the close handshake.
 //
-// note: No different from Close(StatusGoingAway, "") in WASM as there is no way to close
-// a WebSocket without the close handshake.
+// In Wasm, browsers do not expose an abortive close for an open socket.
+// CloseNow calls WebSocket.close() with no status code, releases event
+// listeners, and returns without waiting for the peer's close frame.
 func (c *Conn) CloseNow() error {
-	return c.Close(StatusGoingAway, "")
+	// Defense-in-depth: serialize concurrent or re-entrant CloseNow calls
+	// without taking closingMu. Single-threaded Wasm rarely preempts between
+	// isClosed and close below, but JS monkey-patches on removeEventListener or
+	// close can synchronously re-enter CloseNow; returning immediately avoids
+	// both double-close recursion and self-deadlocking on <-c.closed.
+	if c.closingNow.Swap(true) || c.isClosed() {
+		return fmt.Errorf("failed to immediately close WebSocket: %w", net.ErrClosed)
+	}
+
+	// Release listeners immediately instead of waiting for onclose. On a
+	// black-holed connection, onclose may not fire until the browser's
+	// transport timeout, which would leak js.Func handles, pin c, and keep
+	// buffering messages in readBuf. Once CloseNow marks c closed below,
+	// late onclose/onerror events have no state left to update anyway.
+	c.releaseEventHandlers()
+	err := c.ws.CloseWithoutCode()
+	c.close(net.ErrClosed, false)
+	if err != nil {
+		return fmt.Errorf("failed to immediately close WebSocket: %w", err)
+	}
+	return nil
 }
 
 func (c *Conn) closeAndWait(code StatusCode, reason string) error {

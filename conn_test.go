@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -542,7 +543,9 @@ func TestWasm(t *testing.T) {
 		t.SkipNow()
 	}
 
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stallCtx, cancelStall := context.WithCancel(context.Background())
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		err := echoServer(w, r, &websocket.AcceptOptions{
 			Subprotocols:       []string{"echo"},
 			InsecureSkipVerify: true,
@@ -550,8 +553,61 @@ func TestWasm(t *testing.T) {
 		if err != nil {
 			t.Error(err)
 		}
-	}))
+	})
+	mux.HandleFunc("/stall", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+		})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.CloseNow()
+		<-stallCtx.Done()
+	})
+	var (
+		readCloseMu   sync.Mutex
+		readCloseDone = make(map[string]chan error)
+	)
+	getReadCloseCh := func(id string) chan error {
+		readCloseMu.Lock()
+		defer readCloseMu.Unlock()
+		ch, ok := readCloseDone[id]
+		if !ok {
+			ch = make(chan error, 1)
+			readCloseDone[id] = ch
+		}
+		return ch
+	}
+	mux.HandleFunc("/read-close", func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true,
+		})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.CloseNow()
+		_, _, err = c.Read(stallCtx)
+		getReadCloseCh(r.URL.Query().Get("id")) <- err
+	})
+	mux.HandleFunc("/read-close-status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		id := r.URL.Query().Get("id")
+		select {
+		case err := <-getReadCloseCh(id):
+			readCloseMu.Lock()
+			delete(readCloseDone, id)
+			readCloseMu.Unlock()
+			fmt.Fprintf(w, "%d", websocket.CloseStatus(err))
+		case <-r.Context().Done():
+		case <-stallCtx.Done():
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
+		}
+	})
+	s := httptest.NewServer(mux)
 	defer s.Close()
+	defer cancelStall()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
