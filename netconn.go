@@ -48,31 +48,9 @@ import (
 func NetConn(ctx context.Context, c *Conn, msgType MessageType) net.Conn {
 	c.SetReadLimit(-1)
 
-	nc := &netConn{
-		c:       c,
-		msgType: msgType,
-		readMu:  newMu(c),
-		writeMu: newMu(c),
-	}
-
-	nc.writeCtx, nc.writeCancel = context.WithCancel(ctx)
+	nc := &netConn{readMu: newMu(c)}
+	nc.DeadlineWriter.init(ctx, c, msgType)
 	nc.readCtx, nc.readCancel = context.WithCancel(ctx)
-
-	nc.writeTimer = time.AfterFunc(math.MaxInt64, func() {
-		if !nc.writeMu.tryLock() {
-			// If the lock cannot be acquired, then there is an
-			// active write goroutine and so we should cancel the context.
-			nc.writeCancel()
-			return
-		}
-		defer nc.writeMu.unlock()
-
-		// Prevents future writes from writing until the deadline is reset.
-		nc.writeExpired.Store(1)
-	})
-	if !nc.writeTimer.Stop() {
-		<-nc.writeTimer.C
-	}
 
 	nc.readTimer = time.AfterFunc(math.MaxInt64, func() {
 		if !nc.readMu.tryLock() {
@@ -94,14 +72,7 @@ func NetConn(ctx context.Context, c *Conn, msgType MessageType) net.Conn {
 }
 
 type netConn struct {
-	c       *Conn
-	msgType MessageType
-
-	writeTimer   *time.Timer
-	writeMu      *mu
-	writeExpired atomic.Int64
-	writeCtx     context.Context
-	writeCancel  context.CancelFunc
+	DeadlineWriter
 
 	readTimer   *time.Timer
 	readMu      *mu
@@ -115,26 +86,10 @@ type netConn struct {
 var _ net.Conn = &netConn{}
 
 func (nc *netConn) Close() error {
-	nc.writeTimer.Stop()
-	nc.writeCancel()
+	nc.DeadlineWriter.Close()
 	nc.readTimer.Stop()
 	nc.readCancel()
 	return nc.c.Close(StatusNormalClosure, "")
-}
-
-func (nc *netConn) Write(p []byte) (int, error) {
-	nc.writeMu.forceLock()
-	defer nc.writeMu.unlock()
-
-	if nc.writeExpired.Load() == 1 {
-		return 0, fmt.Errorf("failed to write: %w", context.DeadlineExceeded)
-	}
-
-	err := nc.c.Write(nc.writeCtx, nc.msgType, p)
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
 }
 
 func (nc *netConn) Read(p []byte) (int, error) {
@@ -201,20 +156,6 @@ func (a websocketAddr) String() string {
 func (nc *netConn) SetDeadline(t time.Time) error {
 	nc.SetWriteDeadline(t)
 	nc.SetReadDeadline(t)
-	return nil
-}
-
-func (nc *netConn) SetWriteDeadline(t time.Time) error {
-	nc.writeExpired.Store(0)
-	if t.IsZero() {
-		nc.writeTimer.Stop()
-	} else {
-		dur := time.Until(t)
-		if dur <= 0 {
-			dur = 1
-		}
-		nc.writeTimer.Reset(dur)
-	}
 	return nil
 }
 
