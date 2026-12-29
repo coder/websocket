@@ -182,6 +182,9 @@ func (mw *msgWriter) writeCompressedFrame(ctx context.Context, p []byte) (int, e
 
 	_, err = mw.c.writeFrame(ctx, true, true, mw.opcode, buf.Bytes())
 	if err != nil {
+		// The peer may not have received p, later messages must not refer
+		// back to it.
+		mw.putFlateWriter()
 		return 0, err
 	}
 	return len(p), nil
