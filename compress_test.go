@@ -11,10 +11,12 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket/internal/test/assert"
 	"github.com/coder/websocket/internal/test/xrand"
+	"github.com/coder/websocket/internal/xsync"
 )
 
 func Test_slidingWindow(t *testing.T) {
@@ -221,6 +223,86 @@ func TestWriteThenWriterContextTakeover(t *testing.T) {
 	assert.Success(t, r.err)
 	assert.Equal(t, "Write type", MessageText, r.typ)
 	assert.Equal(t, "Write content", string(msg1), string(r.p))
+}
+
+// TestWriteCanceledContextTakeover verifies that messages sent after a Write
+// that gave up before sending its frame do not refer back to the unsent message.
+//
+// This is a regression test for https://github.com/coder/websocket/issues/630
+func TestWriteCanceledContextTakeover(t *testing.T) {
+	t.Parallel()
+
+	streamWrite := func(ctx context.Context, c *Conn, p []byte) error {
+		w, err := c.Writer(ctx, MessageText)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(p)
+		if err != nil {
+			return err
+		}
+		return w.Close()
+	}
+	write := func(ctx context.Context, c *Conn, p []byte) error {
+		return c.Write(ctx, MessageText, p)
+	}
+
+	for _, m := range compressedModes {
+		for _, tc := range []struct {
+			name   string
+			client bool
+			next   func(ctx context.Context, c *Conn, p []byte) error
+		}{
+			{"client/Write", true, write},
+			{"client/Writer", true, streamWrite},
+			{"server/Write", false, write},
+			{"server/Writer", false, streamWrite},
+		} {
+			t.Run(m.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					writerSide, readerSide := net.Pipe()
+					defer writerSide.Close()
+					defer readerSide.Close()
+
+					c := newPipeConn(writerSide, tc.client, m.mode)
+					defer c.CloseNow()
+					peer := newPipeConn(readerSide, !tc.client, m.mode)
+					defer peer.CloseNow()
+
+					roundTrip := func(name string, next func(context.Context, *Conn, []byte) error, msg string) {
+						t.Helper()
+						errs := xsync.Go(func() error {
+							return next(t.Context(), c, []byte(msg))
+						})
+						_, p, err := peer.Read(t.Context())
+						assert.Success(t, err)
+						assert.Equal(t, name, msg, string(p))
+						assert.Success(t, <-errs)
+					}
+
+					roundTrip("first message", write, xrand.String(512))
+
+					for range 3 {
+						unsent := xrand.String(512)
+
+						// Hold the frame lock like a slow concurrent frame would.
+						c.writeFrameMu.forceLock()
+						ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+						err := c.Write(ctx, MessageText, []byte(unsent))
+						cancel()
+						c.writeFrameMu.unlock()
+						assert.ErrorIs(t, context.DeadlineExceeded, err)
+
+						// Repeats the unsent message so the compressor would refer
+						// back to it.
+						roundTrip("message after unsent", tc.next, unsent[:256])
+						roundTrip("second message after unsent", tc.next, unsent)
+					}
+				})
+			})
+		}
+	}
 }
 
 // TestCompressionDictionaryPreserved verifies that context takeover mode
