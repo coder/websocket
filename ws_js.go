@@ -101,8 +101,14 @@ func (c *Conn) init() {
 	})
 
 	c.releaseOnError = c.ws.OnError(func(v js.Value) {
-		c.setCloseErr(errors.New(v.Get("message").String()))
-		c.closeWithInternal()
+		// The connection has failed. Don't call Close: it waits for the close
+		// event, which can't be delivered before this handler returns, so it
+		// would block the JavaScript event loop for good.
+		c.close(errors.New(v.Get("message").String()), false)
+
+		c.releaseOnClose()
+		c.releaseOnError()
+		c.releaseOnMessage()
 	})
 
 	c.releaseOnMessage = c.ws.OnMessage(func(e wsjs.MessageEvent) {
