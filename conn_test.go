@@ -982,3 +982,39 @@ func TestConnClosePropagation(t *testing.T) {
 		checkConnErrs(t, this, other)
 	})
 }
+
+func TestWriteInvalidMessageType(t *testing.T) {
+	t.Parallel()
+
+	c1, c2 := wstest.Pipe(nil, nil)
+	defer c1.CloseNow()
+	defer c2.CloseNow()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Values other than MessageText and MessageBinary must not be sent as
+	// a raw opcode: 0 is continuation, 8 is close and 9 is ping.
+	for _, typ := range []websocket.MessageType{0, 3, 8, 9, -1} {
+		err := c1.Write(ctx, typ, []byte("hi"))
+		assert.Error(t, err)
+		assert.Contains(t, err, "unexpected message type")
+
+		_, err = c1.Writer(ctx, typ)
+		assert.Error(t, err)
+		assert.Contains(t, err, "unexpected message type")
+	}
+
+	// The connection is still usable and nothing was sent for the
+	// rejected writes.
+	writeErr := make(chan error, 1)
+	go func() {
+		writeErr <- c1.Write(ctx, websocket.MessageText, []byte("hello"))
+	}()
+
+	typ, got, err := c2.Read(ctx)
+	assert.Success(t, err)
+	assert.Success(t, <-writeErr)
+	assert.Equal(t, "message type", websocket.MessageText, typ)
+	assert.Equal(t, "message", "hello", string(got))
+}
