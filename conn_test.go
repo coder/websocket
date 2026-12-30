@@ -416,10 +416,67 @@ func TestConn(t *testing.T) {
 		n1 := websocket.NetConn(tt.ctx, c1, websocket.MessageBinary)
 		n2 := websocket.NetConn(tt.ctx, c2, websocket.MessageBinary)
 
-		n1.SetDeadline(time.Now().Add(-time.Minute))
-		n2.SetDeadline(time.Now().Add(-time.Minute))
+		buf := make([]byte, 32)
+		for range 100 {
+			assert.Success(t, n1.SetReadDeadline(time.Now().Add(-time.Second)))
+			_, err := n1.Read(buf)
+			assert.ErrorIs(t, context.DeadlineExceeded, err)
+			assert.ErrorIs(t, os.ErrDeadlineExceeded, err)
+			var ne2 net.Error
+			if !errors.As(err, &ne2) || !ne2.Timeout() {
+				t.Fatalf("expected timeout net.Error, got %v", err)
+			}
+			assert.Success(t, n1.SetReadDeadline(time.Time{}))
 
-		// No panic we're good.
+			writeErr := xsync.Go(func() error {
+				_, err := n2.Write([]byte("read remains usable"))
+				return err
+			})
+			n, err := n1.Read(buf)
+			assert.Success(t, err)
+			assert.Success(t, <-writeErr)
+			assert.Equal(t, "read after clearing deadline", "read remains usable", string(buf[:n]))
+
+			assert.Success(t, n1.SetWriteDeadline(time.Now().Add(-time.Second)))
+			_, err = n1.Write([]byte("expired write"))
+			assert.ErrorIs(t, context.DeadlineExceeded, err)
+			assert.ErrorIs(t, os.ErrDeadlineExceeded, err)
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				t.Fatalf("expected timeout net.Error, got %v", err)
+			}
+			assert.Success(t, n1.SetWriteDeadline(time.Time{}))
+
+			writeErr = xsync.Go(func() error {
+				_, err := n1.Write([]byte("write remains usable"))
+				return err
+			})
+			n, err = n2.Read(buf)
+			assert.Success(t, err)
+			assert.Success(t, <-writeErr)
+			assert.Equal(t, "write after clearing deadline", "write remains usable", string(buf[:n]))
+		}
+
+		readErr := xsync.Go(func() error {
+			_, err := n1.Read(buf)
+			return err
+		})
+		// Let the read goroutine acquire readMu before starting the deadline.
+		time.Sleep(time.Millisecond)
+		assert.Success(t, n1.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+		err := <-readErr
+		assert.ErrorIs(t, context.DeadlineExceeded, err)
+		assert.ErrorIs(t, os.ErrDeadlineExceeded, err)
+		var ne3 net.Error
+		if !errors.As(err, &ne3) || !ne3.Timeout() {
+			t.Fatalf("expected timeout net.Error, got %v", err)
+		}
+		assert.Success(t, n1.SetReadDeadline(time.Time{}))
+		_, err = n1.Read(buf)
+		assert.Error(t, err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("clearing an active read deadline should expose the closed connection, got %v", err)
+		}
 	})
 
 	t.Run("wsjson", func(t *testing.T) {

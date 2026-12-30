@@ -584,15 +584,6 @@ func (m *mu) forceLock() {
 	m.ch <- struct{}{}
 }
 
-func (m *mu) tryLock() bool {
-	select {
-	case m.ch <- struct{}{}:
-		return true
-	default:
-		return false
-	}
-}
-
 func (m *mu) unlock() {
 	select {
 	case <-m.ch:
