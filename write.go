@@ -115,6 +115,13 @@ func (c *Conn) write(ctx context.Context, typ MessageType, p []byte) (int, error
 }
 
 func (mw *msgWriter) reset(ctx context.Context, typ MessageType) error {
+	// Reject other values instead of sending them as a raw opcode, which
+	// could emit a continuation, close or ping frame. This matches the
+	// WASM implementation.
+	if typ != MessageText && typ != MessageBinary {
+		return fmt.Errorf("unexpected message type: %v", typ)
+	}
+
 	err := mw.mu.lock(ctx)
 	if err != nil {
 		return err
